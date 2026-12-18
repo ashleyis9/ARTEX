@@ -11,6 +11,7 @@ import {
   RadioTowerIcon,
   SearchIcon,
   ShieldAlertIcon,
+  SparklesIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -54,7 +55,7 @@ export default function SystemSettingsPage() {
     runtime,
     trafficRetention,
   } = state;
-  const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction } = switches;
+  const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction, autoSurface, autoAdvisor, autoChain } = switches;
   const { enabled: webSearch, backend, proxy: proxyInput } = webSearchState;
   const { set: braveKeySet, input: braveKeyInput } = apiKeys.brave;
   const { set: tavilyKeySet, input: tavilyKeyInput } = apiKeys.tavily;
@@ -199,6 +200,26 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => {
         dispatch({ type: "switchChanged", key: "noaCompaction", value: !v }); // revert on failure
+        saveFailed(e as Error);
+      });
+  };
+
+  // Pro-line AI auto-assist toggles (surface probe / advisor default on, chain off).
+  const toggleAuto = (
+    key: "autoSurface" | "autoAdvisor" | "autoChain",
+    setting: "auto_surface_enabled" | "auto_advisor_enabled" | "auto_chain_enabled",
+    v: boolean,
+    label: string,
+  ) => {
+    dispatch({ type: "switchChanged", key, value: v }); // optimistic
+    api
+      .setSettings({ [setting]: v })
+      .then((s) => {
+        apply(s);
+        toast.success(`${label}${v ? "已开启" : "已关闭"}`);
+      })
+      .catch((e) => {
+        dispatch({ type: "switchChanged", key, value: !v }); // revert on failure
         saveFailed(e as Error);
       });
   };
@@ -596,6 +617,57 @@ export default function SystemSettingsPage() {
               disabled={!loaded}
               onCheckedChange={toggleNoaCompaction}
             />
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <SparklesIcon className="size-4" />
+              AI 自动辅助
+            </CardTitle>
+            <CardDescription>
+              <b>自动攻击面探测</b>：默认开启；每轮规划对任务资产发少量低影响 GET 作为参考。
+              <br />
+              <b>自动参谋</b>：默认开启；独立模型给出最多 4 条验证假设，仅作参考。
+              <br />
+              <b>自动续跳</b>：默认关闭；仅在任务产生新漏洞时自动派生验证利用链的意图，每任务最多 3 条。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="auto-surface" className="text-sm font-normal text-muted-foreground">
+                自动攻击面低影响探测{autoSurface ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="auto-surface"
+                checked={autoSurface}
+                disabled={!loaded}
+                onCheckedChange={(v) => toggleAuto("autoSurface", "auto_surface_enabled", v, "自动攻击面探测")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="auto-advisor" className="text-sm font-normal text-muted-foreground">
+                自动参谋{autoAdvisor ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="auto-advisor"
+                checked={autoAdvisor}
+                disabled={!loaded}
+                onCheckedChange={(v) => toggleAuto("autoAdvisor", "auto_advisor_enabled", v, "自动参谋")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="auto-chain" className="text-sm font-normal text-muted-foreground">
+                自动续跳{autoChain ? " · 已开启" : " · 已关闭"}
+              </Label>
+              <Switch
+                id="auto-chain"
+                checked={autoChain}
+                disabled={!loaded}
+                onCheckedChange={(v) => toggleAuto("autoChain", "auto_chain_enabled", v, "自动续跳")}
+              />
+            </div>
           </CardContent>
         </Card>
 

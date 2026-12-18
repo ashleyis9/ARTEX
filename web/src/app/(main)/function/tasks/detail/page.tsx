@@ -20,6 +20,7 @@ import { toast } from "sonner";
 import { DreamerSettings } from "@/components/dreamer-settings";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskRunWindowStatus } from "@/components/task-run-window";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -340,6 +341,25 @@ function TaskDetailInner() {
     }
   }
 
+  // Pro-line: after the run-window dialog saves, reflect the returned task fields.
+  function applySavedRunWindow(updated: Task) {
+    dispatch({
+      type: "detailChanged",
+      patch: {
+        task: {
+          ...(task ?? updated),
+          run_window: updated.run_window,
+          run_window_revision: updated.run_window_revision,
+          run_window_status: updated.run_window_status,
+          run_window_next_at: updated.run_window_next_at,
+          paused: updated.paused,
+          queued: updated.queued,
+        } as Task,
+        paused: updated.paused ?? paused,
+      },
+    });
+  }
+
   // resume_planning clears the planner recovery state of a running task; the
   // server turns it into the full resume for a paused one.
   async function resumePlanning() {
@@ -536,6 +556,7 @@ function TaskDetailInner() {
           </Button>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+        {task && <TaskRunWindowStatus task={task} />}
         <ScopeApprovalBanner key={id} taskId={id} />
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
@@ -557,7 +578,7 @@ function TaskDetailInner() {
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingSummary.agents} />
+          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingSummary.agents} onTaskWindowSaved={applySavedRunWindow} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />

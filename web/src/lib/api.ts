@@ -19,8 +19,10 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetCandidate,
   AssetInterceptRule,
   AssetInterceptRuleInput,
+  AssetRollbackResult,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -37,6 +39,15 @@ import type {
   CoverageFrontierReport,
   CoverageGraphData,
   CoverageProfile,
+  CyberspaceAssetObservation,
+  CyberspaceAssetPreview,
+  CyberspaceDiscoveryRun,
+  CyberspaceProductFingerprintMode,
+  CyberspaceSearchConfig,
+  CyberspaceSearchProvider,
+  CyberspaceTaskCandidatePage,
+  CyberspaceTaskEvidence,
+  CyberspaceTaskReview,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -113,6 +124,7 @@ import type {
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
+  TaskRunWindow,
   TaskScopeRow,
   TaskTemplate,
   TokenTotal,
@@ -130,6 +142,8 @@ import type {
   TrafficResp,
   TrafficStreamDirection,
   TrafficStreamPage,
+  UpdateCheck,
+  UpdateProgress,
   UsageStats,
   WorkspaceFile,
   WorkspaceListing,
@@ -252,6 +266,27 @@ const del = <T>(p: string, body?: unknown) =>
 
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
+// Pro-line: download a binary GET response to a file (e.g. the Burp package zip).
+async function downloadBinary(path: string, filename: string): Promise<void> {
+  if (MOCK) throw new Error("演示数据没有可下载的 Burp 流量包");
+  const response = await apiFetch(path);
+  if (!response.ok) {
+    let message = `下载失败：${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+    } catch {
+      // Non-JSON errors keep the status-based message.
+    }
+    throw new Error(message);
+  }
+  const objectURL = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement("a");
+  anchor.href = objectURL;
+  anchor.download = filename;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(objectURL), 30_000);
+}
 const tq = (task?: string, sep: "?" | "&" = "?") => (task ? `${sep}task=${encodeURIComponent(task)}` : "");
 
 // findingFilterParams serializes the findings page filters into a query string. List /
@@ -446,6 +481,9 @@ export const api = {
     credentials?: TaskCredentialInput[];
     targetGate?: boolean; // omitted = backend default (on for scoped tasks); false = explicit opt-out
     turbo?: boolean; // omitted = off
+    cyberspaceProviderIDs?: string[];
+    cyberspaceSearchEnabled?: boolean;
+    runWindow?: TaskRunWindow;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -466,6 +504,9 @@ export const api = {
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
       target_gate: input.targetGate, // undefined is dropped by JSON.stringify: the backend then defaults it on for scoped tasks
       turbo: input.turbo, // undefined is dropped by JSON.stringify, so an untouched form sends the same payload as before
+      cyberspace_provider_ids: input.cyberspaceProviderIDs,
+      cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
+      run_window: input.runWindow,
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -514,6 +555,9 @@ export const api = {
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume" | "resume_planning") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  // Pro-line: scheduled run window (PUT /tasks/{id}/run-window). revision guards lost updates.
+  updateTaskRunWindow: (id: string, revision: number, window: TaskRunWindow | null) =>
+    put<Task>(`/tasks/${encodeURIComponent(id)}/run-window`, { revision, window }),
   extendTask: (id: string, seconds: number) =>
     post<{
       id: string;
@@ -765,6 +809,55 @@ export const api = {
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
+  // Pro-line: auto-extracted asset candidates + rollback + cyberspace search evidence.
+  assetCandidates: (taskId: string, status = "") =>
+    get<{ candidates: AssetCandidate[]; total: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/asset-candidates${status ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ).then((response) => ({ candidates: arr(response.candidates), total: response.total ?? 0 })),
+  confirmAssetCandidate: (taskId: string, candidateId: number) =>
+    post<AssetCandidate>(`/tasks/${encodeURIComponent(taskId)}/asset-candidates/${candidateId}/confirm`, {}),
+  rejectAssetCandidate: (taskId: string, candidateId: number) =>
+    post<AssetCandidate>(`/tasks/${encodeURIComponent(taskId)}/asset-candidates/${candidateId}/reject`, {}),
+  rollbackTaskAssets: (taskId: string, input: { source?: string; created_by_step?: string; traffic_id?: string }) =>
+    post<AssetRollbackResult>(`/tasks/${encodeURIComponent(taskId)}/assets/rollback`, {
+      source: input.source ?? "auto_extract",
+      created_by_step: input.created_by_step ?? "",
+      traffic_id: input.traffic_id ?? "",
+    }),
+  taskCyberspacePreview: (taskId: string, assetId: number) =>
+    get<CyberspaceAssetPreview>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-preview`),
+  observeTaskAsset: (
+    taskId: string,
+    assetId: number,
+    providerId: string,
+    certificateSHA1?: string,
+    productMode?: CyberspaceProductFingerprintMode,
+  ) =>
+    post<CyberspaceAssetObservation>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-observation`, {
+      provider_id: providerId,
+      certificate_sha1: certificateSHA1,
+      product_fingerprint_mode: productMode,
+      include_evidence_receipt: true,
+    }),
+  taskCyberspaceEvidence: (taskId: string) =>
+    get<{ evidence: CyberspaceTaskEvidence[]; reviews: CyberspaceTaskReview[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`,
+    ),
+  taskCyberspaceCandidates: (taskId: string, offset: number) =>
+    get<CyberspaceTaskCandidatePage>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`),
+  taskCyberspaceDiscoveryRuns: (taskId: string, refresh = 0) =>
+    get<{ items: CyberspaceDiscoveryRun[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery-runs?refresh=${encodeURIComponent(String(refresh))}`,
+    ),
+  retryTaskCyberspaceDiscovery: (taskId: string) =>
+    post<{ queued: boolean }>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery/retry`),
+  saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
+    post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),
+  reviewTaskCyberspaceEvidence: (taskId: string, evidenceIds: string[], previousId?: string) =>
+    post<CyberspaceTaskReview>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-review`, {
+      evidence_ids: evidenceIds,
+      previous_id: previousId,
+    }),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
 
@@ -855,6 +948,21 @@ export const api = {
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
       `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
+    ),
+  // Pro-line: developer delivery report + Burp package download.
+  findingDeliveryReport: (taskId: string, findingId: string, signal?: AbortSignal) =>
+    http<{
+      exists: boolean;
+      has_detailed_report?: boolean;
+      content: string;
+      cvss_vector: string;
+      evidence_version: number;
+      current_evidence_version: number;
+    }>(`/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/delivery-report`, { signal }),
+  downloadFindingBurpPackage: (taskId: string, findingId: string) =>
+    downloadBinary(
+      `/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/burp-package`,
+      `artex-finding-${findingId}-burp.zip`,
     ),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
@@ -1763,4 +1871,17 @@ export const api = {
   // ledger, exact per call, covering per-agent bindings / pooling / interrupted spend).
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+
+  // ---- Pro-line: network-space search provider configuration ----
+  cyberspaceSearchProviders: () =>
+    get<{ providers: CyberspaceSearchProvider[] }>("/cyberspace-search/providers").then((r) => arr(r.providers)),
+  saveCyberspaceSearchProvider: (id: string, config: CyberspaceSearchConfig) =>
+    put<CyberspaceSearchProvider>(`/cyberspace-search/providers/${encodeURIComponent(id)}`, config),
+  testCyberspaceSearchProviders: () =>
+    post<{ providers: CyberspaceSearchProvider[] }>("/cyberspace-search/test").then((r) => arr(r.providers)),
+
+  // ---- Pro-line: in-app self-update (server/update.go) ----
+  checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
+  applyUpdate: () => post<{ ok: boolean; target: string }>("/update/apply"),
+  rollbackUpdate: () => post<{ ok: boolean }>("/update/rollback"),
 };

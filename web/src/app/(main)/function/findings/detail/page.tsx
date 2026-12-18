@@ -38,6 +38,7 @@ import {
   SEVERITIES,
   VerificationBadge,
 } from "../_components/findings-table";
+import { DeliveryReportSection } from "./_components/delivery-report-section";
 import { FindingLineageView } from "./lineage";
 
 function fmtTime(ts: string) {
@@ -356,6 +357,12 @@ function FindingDetailInner({ id, contextTaskId, backHref }: { id: string; conte
         >
           {t("Exploration graph")}
         </TabsTrigger>
+        <TabsTrigger
+          value="delivery-report"
+          className="h-auto flex-none px-2 py-2 @lg:text-sm text-xs after:-bottom-px"
+        >
+          交付报告
+        </TabsTrigger>
       </TabsList>
 
       <TabsContent value="overview" className="wrap-anywhere min-w-0 space-y-4">
@@ -374,6 +381,21 @@ function FindingDetailInner({ id, contextTaskId, backHref }: { id: string; conte
       </TabsContent>
       <TabsContent value="lineage" className="min-w-0">
         <FindingLineageView findingId={finding.id} />
+      </TabsContent>
+      <TabsContent value="delivery-report" className="wrap-anywhere min-w-0">
+        <DeliveryReportSection
+          content={finding.delivery_report}
+          name={finding.name}
+          category={finding.vulnclass}
+          summary={finding.summary}
+          findingId={finding.finding_id}
+          trafficCount={finding.traffic_count}
+          cvssVector={finding.delivery_report_cvss_vector}
+          reportEvidenceVersion={finding.delivery_report_evidence_version}
+          currentEvidenceVersion={finding.delivery_report_current_evidence_version}
+          stale={finding.delivery_report_stale}
+          hasDetailedReport={Boolean(finding.report)}
+        />
       </TabsContent>
     </Tabs>
   );

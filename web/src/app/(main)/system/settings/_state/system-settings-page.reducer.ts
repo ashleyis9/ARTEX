@@ -10,6 +10,10 @@ export type SettingsSwitches = {
   injectWorker: boolean;
   /** Experimental: noa context compaction (off by default). */
   noaCompaction: boolean;
+  /** Pro-line: AI auto-assist toggles (surface probe / advisor default on, chain off). */
+  autoSurface: boolean;
+  autoAdvisor: boolean;
+  autoChain: boolean;
 };
 
 export type SettingsSwitch = keyof SettingsSwitches;
@@ -60,6 +64,9 @@ export const initialSystemSettingsPageState: SystemSettingsPageState = {
     injectPlanner: true,
     injectWorker: true,
     noaCompaction: false,
+    autoSurface: true,
+    autoAdvisor: true,
+    autoChain: false,
   },
   webSearch: { enabled: false, backend: "ddgs", proxy: "" },
   apiKeys: {
@@ -89,6 +96,9 @@ function applySettings(state: SystemSettingsPageState, s: Settings): SystemSetti
       injectPlanner: s.constraints_inject_planner !== false,
       injectWorker: s.constraints_inject_worker !== false,
       noaCompaction: !!s.noa_compaction,
+      autoSurface: s.auto_surface_enabled !== false,
+      autoAdvisor: s.auto_advisor_enabled !== false,
+      autoChain: s.auto_chain_enabled === true,
     }),
   );
   next = setSlice(

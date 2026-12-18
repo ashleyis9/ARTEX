@@ -34,6 +34,7 @@ import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/
 import { MentionTextarea } from "@/components/mention-textarea";
 import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll-to-bottom-button";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
+import { useTaskRunWindowDialog } from "@/components/task-run-window";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
 import {
@@ -68,6 +69,7 @@ import type {
   InterceptPendingSummary,
   Session,
   SessionStatus,
+  Task,
   TaskLLMResolution,
   TaskNode,
   TokenTotal,
@@ -455,11 +457,14 @@ export function SessionsTab({
   taskId,
   taskPaused = false,
   pendingIntercepts,
+  onTaskWindowSaved,
 }: {
   taskId: string;
   taskPaused?: boolean;
   pendingIntercepts: InterceptPendingSummary["agents"];
+  onTaskWindowSaved?: (task: Task) => void;
 }) {
+  const windowDialog = useTaskRunWindowDialog(taskId, onTaskWindowSaved ?? (() => {}));
   const approvalFocus = useApprovalFocus({ taskId });
   const [state, dispatch] = React.useReducer(sessionsTabReducer, MAIN_ID, initSessionsTabState);
   const { store } = state;
@@ -1355,6 +1360,7 @@ export function SessionsTab({
   function send() {
     const text = input.trim();
     const atts = attachments;
+    if (windowDialog.intercept(text, () => dispatch({ type: "inputChanged", input: "" }))) return;
     if (side.handleCommand(text, () => dispatch({ type: "inputChanged", input: "" }))) return;
     if ((!text && atts.length === 0) || sending || mainBusy) return;
     // No optimistic echo: the backend persists+broadcasts the human turn before it
@@ -1419,6 +1425,7 @@ export function SessionsTab({
 
   return (
     <TooltipProvider delayDuration={300}>
+      {windowDialog.dialog}
       {/* Height reserve: the page header (--task-header-h, measured by the page; ≈ 7.5rem with
         the title row + goal + Tabs, more while a banner shows) + content padding. Mobile p-4, desktop lg:p-6,
         and desktop also needs scroll headroom, so the two tiers add 2.5rem / 5.5rem — mobile reusing 5.5rem
@@ -1846,6 +1853,9 @@ export function SessionsTab({
                     className="max-h-36 min-h-9 overflow-y-auto"
                   />
                   <InputGroupAddon align="block-end">
+                    <InputGroupButton size="xs" variant="ghost" onClick={windowDialog.open}>
+                      运行窗口
+                    </InputGroupButton>
                     <InputGroupButton
                       size="icon-xs"
                       variant="ghost"

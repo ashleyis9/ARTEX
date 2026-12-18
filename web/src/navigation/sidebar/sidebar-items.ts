@@ -25,6 +25,7 @@ import {
   Wrench,
 } from "lucide-react";
 
+import { CyberspaceSearchIcon } from "@/components/cyberspace-search-icon";
 import { t } from "@/i18n";
 
 export type NavBadge = "new" | "soon";
@@ -104,6 +105,12 @@ export const sidebarItems: NavGroup[] = [
       { id: "skills", title: t("Skill"), url: "/system/skills", icon: Sparkles },
       { id: "tools", title: t("Tools"), url: "/system/tools", icon: Wrench },
       { id: "mcp", title: t("MCP"), url: "/system/mcp", icon: Plug },
+      {
+        id: "cyberspace-search",
+        title: "网络空间搜索引擎（实验功能）",
+        url: "/system/cyberspace-search",
+        icon: CyberspaceSearchIcon,
+      },
     ],
   },
   {

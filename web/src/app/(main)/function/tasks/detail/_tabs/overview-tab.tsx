@@ -95,6 +95,7 @@ const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   agent: t("Agent"),
   manual: t("Manual"),
   turbo: t("Turbo"),
+  cyberspace: "网络空间搜索引擎",
 };
 
 function StatCard({

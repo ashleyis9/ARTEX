@@ -1,11 +1,20 @@
 "use client";
 
-import { type ComponentPropsWithoutRef, createContext, useContext } from "react";
+import {
+  Children,
+  type ComponentPropsWithoutRef,
+  createContext,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+  useContext,
+} from "react";
 
 import { ImageOff } from "lucide-react";
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { CopyButton } from "@/components/copy-button";
 import { httpHref } from "@/lib/http-href";
 
 const PreContext = createContext(false);
@@ -123,10 +132,72 @@ const components: Components = {
   h4: ({ node, ...p }) => <div className="mt-1.5 text-sm font-medium text-foreground/90" {...p} />,
 };
 
-export function Markdown({ text, semanticHeadings = false }: { text: string; semanticHeadings?: boolean }) {
+// Pro-line: delivery reports carry ```http / ```python reproduction blocks; this
+// variant adds a copy button (Burp packet / reproduction script) above those.
+function reproductionCopyAction(language: string | undefined) {
+  if (language === "python") {
+    return { label: "复制脚本", successMessage: "已复制 Python 复现脚本" };
+  }
+  if (language === "http") {
+    return { label: "复制 Burp 数据包", successMessage: "已复制 Burp HTTP 数据包" };
+  }
+  return undefined;
+}
+
+const copyReproductionComponents: Components = {
+  ...documentComponents,
+  pre: ({ node, children, ...p }) => {
+    const codeNode = Children.toArray(children)[0];
+    const code = isValidElement(codeNode)
+      ? (codeNode as ReactElement<{ className?: string; children?: ReactNode }>)
+      : undefined;
+    const language = /language-([\w-]+)/.exec(code?.props.className ?? "")?.[1]?.toLowerCase();
+    const copyAction = reproductionCopyAction(language);
+    const codeText = typeof code?.props.children === "string" ? code.props.children.replace(/\r?\n$/, "") : "";
+    if (!copyAction || !codeText.trim()) {
+      return (
+        <pre className="my-1.5 overflow-auto rounded-md bg-muted/70 p-2.5 text-xs leading-relaxed" {...p}>
+          {children}
+        </pre>
+      );
+    }
+    return (
+      <div className="my-1.5 overflow-hidden rounded-md bg-muted/70">
+        <div className="flex justify-start border-border/70 border-b px-2 py-1">
+          <CopyButton
+            text={codeText}
+            label={copyAction.label}
+            successMessage={copyAction.successMessage}
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2"
+          />
+        </div>
+        <pre {...p} className="m-0 overflow-auto bg-transparent p-2.5 text-xs leading-relaxed">
+          {children}
+        </pre>
+      </div>
+    );
+  },
+};
+
+export function Markdown({
+  text,
+  semanticHeadings = false,
+  copyReproductionBlocks = false,
+}: {
+  text: string;
+  semanticHeadings?: boolean;
+  copyReproductionBlocks?: boolean;
+}) {
+  const mdComponents = copyReproductionBlocks
+    ? copyReproductionComponents
+    : semanticHeadings
+      ? documentComponents
+      : components;
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={semanticHeadings ? documentComponents : components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>
         {text}
       </ReactMarkdown>
     </div>

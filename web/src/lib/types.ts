@@ -48,6 +48,23 @@ export interface Task {
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
   target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
   turbo?: boolean; // Turbo mode (on by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
+  // Pro-line scheduled run window + per-task cyberspace provider selection.
+  run_window?: TaskRunWindow;
+  run_window_revision?: number;
+  run_window_status?: "scheduled" | "approved" | "closed" | "pausing";
+  run_window_next_at?: string;
+  deadline_at?: string;
+  report_status?: "writing" | "complete";
+  cyberspace_provider_ids?: string[] | null;
+}
+
+// Pro-line: optional scheduled run window (task_run_window.go). All three times
+// are "HH:MM" in time_zone (IANA name); each is optional.
+export interface TaskRunWindow {
+  start_at?: string;
+  pause_at?: string;
+  end?: string;
+  time_zone: string;
 }
 
 // TaskPlanning is the planner_progress row of GET /tasks/{id}.
@@ -273,6 +290,11 @@ export interface Asset {
   task_source?: string;
   task_source_summary?: string;
   task_source_node_id?: number;
+  // Pro-line: auto-extract provenance columns (assets.source etc).
+  source?: string;
+  verified?: boolean;
+  created_by_step?: string;
+  traffic_id?: string;
 }
 
 export interface IntentAsset {
@@ -422,7 +444,8 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual" | "turbo";
+  source: "auto" | "agent" | "manual" | "turbo" | "cyberspace";
+  discovery_sources?: string[];
   reason?: string;
   approved_by_operator: boolean;
   expanded?: boolean; // omitted when false (json omitempty)
@@ -581,6 +604,15 @@ export interface Finding {
   verification_note?: string; // why the status was reached; empty when verified
   counterevidence?: string; // what was tested and did not work; optional, omitted when empty
   confidence_rationale?: string; // why the conclusion holds; optional, omitted when empty
+  // Pro-line evidence check + delivery report fields (mirror the server DBFinding).
+  evidence_check_status?: "matched" | "unmatched" | "not_assessed";
+  evidence_check_note?: string;
+  evidence_quotes?: { traffic_id?: string; snapshot_id?: string; side: "request" | "response"; quote: string }[];
+  delivery_report?: string;
+  delivery_report_cvss_vector?: string;
+  delivery_report_evidence_version?: number;
+  delivery_report_current_evidence_version?: number;
+  delivery_report_stale?: boolean;
   id: string;
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
   vulnclass: string;
@@ -1142,6 +1174,10 @@ export interface Settings {
   // platform's four agent kinds (planner/worker/main agent/chat) have context compression
   // taken over by noa, replacing built-in compaction; read once per run, applying to runs started afterwards.
   noa_compaction?: boolean;
+  // Pro-line AI auto-assist: bounded surface probing / independent advisor / finding continuation.
+  auto_surface_enabled?: boolean; // default true
+  auto_advisor_enabled?: boolean; // default true
+  auto_chain_enabled?: boolean; // default false
   // ---- Vulnerability IM push (channels are a standalone resource, see /api/notify/*; only three global settings live here) ----
   notify_enabled?: boolean; // master push switch, on by default; one-click kill switch for maintenance windows
   notify_public_base_url?: string; // external base URL for vulnerability detail links; empty = messages carry no link
@@ -2069,4 +2105,231 @@ export interface SharedBrowserInput {
 export interface InterceptPendingSummary {
   total: number;
   agents: { agent_name: string; count: number }[];
+}
+
+// ---- Pro-line (huocai250/ARTEX-Pro) types: auto-extract candidates, cyberspace search, update ----
+
+export type AssetCandidateKind = "domain" | "ip";
+export type AssetCandidateRelation = "in_scope" | "cross_root" | "external";
+export type AssetCandidateStatus = "pending" | "confirmed" | "rejected" | "reference";
+
+export interface AssetCandidate {
+  id: number;
+  task_id: number;
+  kind: AssetCandidateKind;
+  host: string;
+  root_domain?: string;
+  relation: AssetCandidateRelation;
+  status: AssetCandidateStatus;
+  evidence: string[];
+  source: string;
+  created_by_step?: string;
+  traffic_id?: string;
+  first_seen: string;
+  reviewed_at?: string;
+  updated_at: string;
+}
+
+export interface AssetRollbackResult {
+  detached: number;
+  deleted: number;
+  scopes_deleted: number;
+  candidates_deleted: number;
+}
+
+export type CyberspaceProductFingerprintMode = "basic" | "with_icon";
+
+type CyberspacePreviewProvider = {
+  id: string;
+  name: string;
+  lookup_ready: boolean;
+  product_fingerprint_modes?: CyberspaceProductFingerprintMode[];
+};
+
+export type CyberspaceAssetPreview = (
+  | { domain: string; ip?: never; certificate_provider?: never }
+  | { ip: string; domain?: never; certificate_provider?: CyberspacePreviewProvider }
+) & {
+  providers: CyberspacePreviewProvider[];
+};
+
+export interface CyberspaceAssetObservation {
+  provider: string;
+  status: "observed" | "no_record" | "unverified";
+  reason?: string;
+  count?: number;
+  observed_at?: string;
+  queried_at: string;
+  evidence_receipt?: string;
+  product_fingerprints?: {
+    title?: string;
+    protocol?: string;
+    port?: number;
+    server?: string;
+    icon_hash?: string;
+    hash_kind?: string;
+  }[];
+  product_fingerprints_truncated?: boolean;
+}
+
+export interface CyberspaceTaskEvidence
+  extends Omit<
+    CyberspaceAssetObservation,
+    "evidence_receipt" | "product_fingerprints" | "product_fingerprints_truncated"
+  > {
+  id: string;
+  asset_id: number;
+  asset: string;
+  kind: "domain" | "ip" | "certificate";
+  provider_id: string;
+}
+
+export interface CyberspaceCandidateEvidence {
+  icp?: string;
+  sources: string[];
+  relation?: string;
+  ownership_evidence: string[];
+  service_hints?: {
+    source: string;
+    host?: string;
+    connect_address?: string;
+    title?: string;
+    server?: string;
+    organization?: string;
+    asn?: string;
+    protocol?: string;
+    port?: string;
+  }[];
+  related_addresses?: string[];
+  dns_evidence?: {
+    domain: string;
+    addresses?: string[];
+    cname_chain?: string[];
+    edge_signals?: string[];
+    resolved_at?: string;
+  }[];
+}
+
+export interface CyberspaceTaskCandidate {
+  candidate_id: string;
+  domain: string;
+  collected_at?: string;
+  evidence: CyberspaceCandidateEvidence;
+  last_review?: {
+    priority: string;
+    assessment: string;
+    recorded_at?: string;
+    evidence: CyberspaceCandidateEvidence;
+  };
+  changed_fields?: ("sources" | "ownership" | "service_hints")[];
+  handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
+  handling_reason?: string;
+  test_state: "not_scheduled" | "queued" | "running" | "paused" | "completed" | "needs_review";
+  test_reason?: string;
+  finding_count: number;
+  finding_summaries?: string[];
+}
+
+export interface CyberspaceTaskCandidatePage {
+  items: CyberspaceTaskCandidate[];
+  has_more: boolean;
+  limit: number;
+}
+
+export interface CyberspaceDiscoveryRun {
+  id: number;
+  task_id: number;
+  target: string;
+  providers: string[];
+  state: "running" | "completed" | "partial" | "failed";
+  attempt: number;
+  warnings?: string[];
+  last_error?: string;
+  started_at: string;
+  completed_at?: string;
+}
+
+export interface CyberspaceCitedText {
+  text: string;
+  evidence_ids: string[];
+}
+
+export interface CyberspaceTaskReview {
+  id: string;
+  created_at: string;
+  evidence_ids: string[];
+  previous_id?: string;
+  new_evidence_ids: string[];
+  facts?: CyberspaceCitedText[];
+  result: {
+    conclusions: CyberspaceCitedText[];
+    conflicts: CyberspaceCitedText[] | null;
+    gaps: CyberspaceCitedText[] | null;
+    next: {
+      kind: "corroborate" | "review_ownership" | "review_observed_at";
+      evidence_id: string;
+    } | null;
+    change: CyberspaceCitedText | null;
+  };
+}
+
+export interface CyberspaceSearchProvider {
+  id: string;
+  name: string;
+  credential: string;
+  needs_account_id: boolean;
+  supports_email: boolean;
+  configured: boolean;
+  account_id_set: boolean;
+  email_set: boolean;
+  enabled: boolean;
+  asset_lookup_supported: boolean;
+  subdomain_discovery_supported: boolean;
+  discovery_capabilities: string[];
+  manual_fingerprint_capabilities?: string[];
+  revision: number;
+  test?: {
+    status: "passed" | "failed" | "unverified";
+    reason?: string;
+    tested_at: string;
+  };
+}
+
+export interface CyberspaceSearchConfig {
+  revision: number;
+  enabled: boolean;
+  api_key?: string;
+  account_id?: string;
+  email?: string;
+  clear?: boolean;
+}
+
+export interface UpdateCheck {
+  current: string;
+  mode: "docker" | "binary";
+  os: string;
+  arch: string;
+  repo: string;
+  has_backup: boolean;
+  boot_notice?: string;
+  rolled_back?: boolean;
+  error?: string;
+  latest?: string;
+  notes?: string;
+  html_url?: string;
+  published_at?: string;
+  asset?: string;
+  asset_available?: boolean;
+  size?: number;
+  has_update?: boolean;
+  comparable?: boolean;
+  reason?: string;
+}
+
+export interface UpdateProgress {
+  phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
+  percent: number;
+  message: string;
+  version?: string;
+  error?: string;
 }
