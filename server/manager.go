@@ -380,6 +380,11 @@ const (
 	// when on, the four agent kinds wired into the platform (planner/worker/main
 	// agent/chat) have context compaction taken over by noa, replacing the built-in compaction. Read once per run; toggling affects only runs started afterwards.
 	settingNoaCompaction = "noa_compaction"
+	// Pro-line AI auto-assist toggles (autoassist.go): auto surface probing and the
+	// independent advisor default on; finding-driven auto chain defaults off.
+	settingAutoSurface = "auto_surface_enabled"
+	settingAutoAdvisor = "auto_advisor_enabled"
+	settingAutoChain   = "auto_chain_enabled"
 	// Target noise profile (off|quiet|balanced|aggressive). When stored it wins over
 	// ARTEX_NOISE_PROFILE, which stays the fallback; applied at startup and on PUT.
 	settingNoiseProfile = "noise_profile"
@@ -734,6 +739,13 @@ func (m *Manager) NoaCompactionEnabled() bool {
 func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
+
+// AutoSurfaceEnabled / AutoAdvisorEnabled default on; AutoChainEnabled defaults
+// off (Pro line). They are read on every planner round so changes apply without
+// rebuilding agents.
+func (m *Manager) AutoSurfaceEnabled() bool { return m.pg.GetBool(settingAutoSurface, true) }
+func (m *Manager) AutoAdvisorEnabled() bool { return m.pg.GetBool(settingAutoAdvisor, true) }
+func (m *Manager) AutoChainEnabled() bool   { return m.pg.GetBool(settingAutoChain, false) }
 
 // LLMPoolEnabled reports whether LLM failover ("round-robin") is on (off by default;
 // settings.llm_pool_enabled). Read when the provider chain is built (applyLLM),

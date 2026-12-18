@@ -724,6 +724,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
+	// Pro-line: observe every tool result for newly seen in-scope hosts and
+	// register them as assets + emit follow-up discovery intents.
+	tools = tsx.wrapToolsWithAssetDiscovery(tools)
 
 	// The intent is the worker's [sole duty, an invariant across the whole run] → it
 	// goes into the system prompt together with the launch instruction and the raw

@@ -68,6 +68,15 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+
+	// Pro-line AI auto-assist (autoassist.go): bounded surface probing, an
+	// independent advisor call and finding-driven continuation intents.
+	autoMu        sync.Mutex
+	autoStates    map[int64]*autoState
+	autoPrecheck  AutoPrecheck
+	autoSurfaceFn func() bool
+	autoAdvisorFn func() bool
+	autoChainFn   func() bool
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -713,6 +722,12 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// Deterministic passive vulnerability leads from recorded traffic on declared scope hosts.
 	passiveBlock, passiveShown := p.passiveSignalsBlock(taskID, env)
 	situational += passiveBlock
+	// Pro-line AI auto-assist: only on non-endgame rounds, before the main planning
+	// call; its output is advisory reference text spliced into this round's situation.
+	if !tc.Final {
+		ctx = intercept.WithTaskContext(ctx, autoTaskIDText(taskID), "planner", emit)
+		situational += p.autoAdvance(ctx, taskID, as, ts, goal, triggers, tsx, emit)
+	}
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})

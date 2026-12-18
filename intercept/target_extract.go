@@ -52,7 +52,10 @@ var noTargetTools = strSet(
 	// it mentions are the ones the task already worked with, not a request.
 	"Compress",
 	// recorded traffic
-	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages", "diff_identity", "traffic_surface", "traffic_object_flow", "traffic_blind_diff", "traffic_ai_surface", "traffic_signals",
+	"traffic_search", "traffic_get", "traffic_blob", "traffic_messages", "diff_identity", "traffic_surface", "traffic_object_flow", "traffic_blind_diff", "traffic_ai_surface", "traffic_signals", "traffic_waf_state",
+	// Pro-line: the URL a probe targets is already a task asset / scope value,
+	// and waf_payload_variants only transforms a payload (no destination).
+	"detect_wafw00f", "browser_xss_verify", "waf_payload_variants",
 )
 
 // ExtractTargets returns the network targets a tool call declares in its

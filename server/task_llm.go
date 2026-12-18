@@ -869,6 +869,11 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetEgressDenials(s.taskEgressDenials)          // hosts the sandbox proxy refused, and which are approved since
 	pl.SetPassiveSignals(s.taskPassiveTrafficSignals) // zero-token passive leads from recorded traffic on declared scope hosts
 	pl.SetSteerWork(s.engine.SteerWork)
+	// Pro-line AI auto-assist: bounded surface probing, independent advisor and
+	// finding-driven continuation intents. Read per planner round; no rebuild.
+	pl.SetAutoSurfaceEnabled(s.m.AutoSurfaceEnabled)
+	pl.SetAutoAdvisorEnabled(s.m.AutoAdvisorEnabled)
+	pl.SetAutoChainEnabled(s.m.AutoChainEnabled)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // operation-constraint injection into the planner (configurable, on by default)

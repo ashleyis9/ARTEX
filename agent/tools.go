@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -168,6 +169,11 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// wafProbeResults makes a successful wafw00f probe idempotent for one Work.
+	// Repeating its active fingerprint requests would add detection noise without
+	// producing additional evidence for the same service (Pro line).
+	wafProbeMu      sync.Mutex
+	wafProbeResults map[string]WAFW00FProbeResult
 	// frontierSummaryFn overrides DB frontier loading in unit tests.
 	frontierSummaryFn func(int64) (*db.CoverageFrontierReport, error)
 	// workBase is the data directory the run directories live in, the base of the
@@ -1908,6 +1914,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			"items": obj(map[string]any{"traffic_id": str("a real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the finding's conclusion")}, "traffic_id")},
 		"counterevidence":      str("optional: what you tested that did not work (variants, paths, or bypasses that were blocked or came back negative). Fill it when your confidence is not high; omitting it never blocks reporting."),
 		"confidence_rationale": str("optional: why the conclusion holds (which observation rules out the benign explanation). Fill it when your confidence is not high; omitting it never blocks reporting."),
+		"evidence_quotes": map[string]any{"type": "array", "description": "optional: bounded verbatim quotes from bound traffic snapshots that justify the finding (Pro line). Each quote needs side=request|response and the exact text; the machine check marks matched/unmatched against the bound snapshot body.",
+			"items": obj(map[string]any{"traffic_id": str("optional: source traffic id"), "snapshot_id": str("optional: snapshot id"), "side": map[string]any{"type": "string", "enum": []string{"request", "response"}}, "quote": str("verbatim quote, 8..2048 chars")}, "side", "quote")},
 		"force_register":       map[string]any{"type": "boolean", "description": "optional: register even though the advisory duplicate check would suppress this finding. Use it only after a suppression when the new evidence is in fact a distinct defect (different endpoint, parameter or root cause); the suppression answer says so and names the finding it matched."},
 	}, "vulnclass", "name", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
@@ -1919,6 +1927,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                            []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                         []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                                      json.RawMessage   `json:"evidence_hint_id"`
+			EvidenceQuotes                                      []db.FindingEvidenceQuote `json:"evidence_quotes"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1937,7 +1946,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// "not_bound" with the "off; link manually on the page" note, which is what the
 		// caller needs.
 		if !findingTrafficBindingEnabled() {
-			a.TrafficRefs, a.EvidenceHintID = nil, nil
+			a.TrafficRefs, a.EvidenceHintID, a.EvidenceQuotes = nil, nil, nil
 		}
 		// A model routinely emits "evidence_hint_id": 0 (or null/"") meaning "absent",
 		// or passes a stale/non-hint node ID. Because evidence_hint_id is optional and
@@ -1961,7 +1970,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale, EvidenceQuotes: a.EvidenceQuotes}
 		// Advisory dedup (agent/triage.go): a decision model answers "same defect as
 		// an already registered finding?" in one small request instead of a
 		// main-model turn. A confident duplicate is not registered a second time —
@@ -2024,6 +2033,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			t.notify()
 		}
 		t.writes.Findings++
+		// Pro-line: escalate a recorded finding into 1-2 follow-up intents (deduped
+		// per finding through a payload marker so a repeated report adds none).
+		followupIDs := t.autoFollowupIntents(recorded, input)
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
@@ -2031,9 +2043,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			EvidenceStatus  string  `json:"evidence_status"`
+			EvidenceNote    string  `json:"evidence_note,omitempty"`
+			FollowupIntents []int64 `json:"followup_intents,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", FollowupIntents: followupIDs}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). Bind verified HTTP traffic via bind_finding_traffic or the findings page; for non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Do not create the finding again."
