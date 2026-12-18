@@ -108,6 +108,13 @@ type Task struct {
 	// planning round that sees it change clears the recovery state its own
 	// failure may have written after the reset did (Engine.plannerLoop).
 	planResets atomic.Uint64
+
+	// Pro-line scheduled run window (task_run_window.go): policy + revision,
+	// read/written under runWindowMu; cancelFinalPlanner aborts the one final
+	// planner round when the window changes.
+	runWindowMu        sync.RWMutex
+	runWindow          taskRunWindowState
+	cancelFinalPlanner context.CancelCauseFunc
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task

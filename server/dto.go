@@ -71,6 +71,11 @@ type TaskDTO struct {
 	PlanQuietMode       bool               `json:"plan_quiet_mode"` // planner quiet-mode switch (#86), editable mid-run
 	TargetGate          bool               `json:"target_gate"`     // approval gate for asset targets, opt-in, editable mid-run
 	Turbo               bool               `json:"turbo"`           // Turbo mode: approval requests of the task are accepted automatically; off by default, editable mid-run
+	// Pro-line scheduled run window (task_run_window.go).
+	RunWindow         *db.TaskRunWindow `json:"run_window,omitempty"`
+	RunWindowRevision int64             `json:"run_window_revision"`
+	RunWindowStatus   string            `json:"run_window_status,omitempty"`
+	RunWindowNextAt   string            `json:"run_window_next_at,omitempty"`
 	// Planner recovery state; task detail only, absent without a planner_progress row.
 	Planning *PlanningDTO `json:"planning,omitempty"`
 }
@@ -150,6 +155,21 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	window := t.windowSnapshot()
+	var windowStatus, nextAt string
+	if window.policy != nil && !isTerminalStatus(lifecycle.Status) {
+		now := time.Now()
+		switch {
+		case window.waitingToStart(now):
+			windowStatus = "scheduled"
+			nextAt = rfc3339(window.startsAt)
+		case window.allowed(now):
+			windowStatus = "approved"
+			nextAt = rfc3339(window.nextEvent(now))
+		default:
+			windowStatus = "closed"
+		}
+	}
 	return TaskDTO{
 		ID:                  t.ID,
 		ExplorationID:       t.ExpID,
@@ -182,6 +202,10 @@ func taskDTO(t *Task, status string) TaskDTO {
 		PlanQuietMode:       t.PlanQuietMode,
 		TargetGate:          t.targetGate.Load(),
 		Turbo:               t.turbo.Load(),
+		RunWindow:           window.policy,
+		RunWindowRevision:   window.revision,
+		RunWindowStatus:     windowStatus,
+		RunWindowNextAt:     nextAt,
 	}
 }
 

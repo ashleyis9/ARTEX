@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -10,6 +11,18 @@ import (
 	"strconv"
 	"strings"
 )
+
+// HasTaskCyberspaceSearchSelection reports whether the task has at least one
+// network-space search provider selected (Pro line, tasks.cyberspace_provider_ids).
+func (s *AssetStore) HasTaskCyberspaceSearchSelection(ctx context.Context, taskID int64) (bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return false, fmt.Errorf("task store is unavailable")
+	}
+	var selected bool
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(cardinality(cyberspace_provider_ids), 0) > 0
+FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).Scan(&selected)
+	return selected, err
+}
 
 // TaskScope is one row of a task's test scope — coverage scope, not enforced: it is
 // the coverage denominator and the filter for asset queries, and nothing blocks a

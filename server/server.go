@@ -57,6 +57,12 @@ type Server struct {
 	m             *Manager
 	engine        *Engine
 	ctx           context.Context
+	cancel        context.CancelFunc
+	// Pro-line lifecycle coordination (lifecycle_pro.go): Close() cancels ctx and
+	// drains the background goroutines registered through goBackground.
+	lifecycleMu sync.Mutex
+	closing     bool
+	closeOnce   sync.Once
 
 	proxyChecks sync.Map // ids of the proxy pool entries being checked
 
@@ -78,6 +84,11 @@ type Server struct {
 	sharedBrowserOn          bool
 	sharedBrowserHeaded      bool
 	sharedBrowserLockTimeout time.Duration
+
+	// Pro-line: network-space search providers/candidates and evidence review
+	// concurrency (cyberspace_*.go / cyberspace_review.go).
+	cyberspace      *cyberspaceSearch
+	evidenceReviews sync.Map
 
 	setupMu    sync.Mutex
 	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
@@ -143,6 +154,12 @@ type Server struct {
 	chatCancel map[string]context.CancelCauseFunc
 	// Includes retest sandbox cleanup before shutdown.
 	conversationWG sync.WaitGroup
+	// Pro-line background goroutines (cyberspace discovery retry / search test):
+	// goBackground tracks them on backgroundWG so Wait() drains them before exit.
+	backgroundWG sync.WaitGroup
+	// jwtKeyMu guards jwtKey for the snapshot reader used by cyberspace evidence
+	// receipts (the key itself is only written at startup in this tree).
+	jwtKeyMu sync.RWMutex
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's policy: serial → limit 1 (+ optional
@@ -226,7 +243,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -234,6 +252,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		loginLimit: newLoginLimiter(time.Now), pwdLimit: newLoginLimiter(time.Now)}
 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
+	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
 	for _, o := range opts {
 		o(s)
 	}
@@ -388,6 +407,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.restoreTaskRuntimes()
 	s.startStaleSandboxReap()
 	go s.reconcileConcurrency()
+	// Pro-line scheduled run window: pause tasks outside their window, start
+	// tasks whose daily window opens, and keep draining windows in sync.
+	if m.pg != nil {
+		s.goBackground(func() { s.runWindowGuard(s.ctx) })
+	}
 	s.startTaskArchiveWorker()
 	s.startDreamer()
 	s.startDNSLogWatcher()
@@ -414,6 +438,15 @@ func (s *Server) restoreTaskRuntimes() {
 			log.Printf("[activity] task %s outbox: %v", t.ID, err)
 		} else if n > 0 {
 			log.Printf("[activity] task %s stored %d activities recovered from the outbox", t.ID, n)
+		}
+		// Pro-line cyberspace discovery: mark runs interrupted by the restart as
+		// retryable instead of leaving them 'running' in the UI.
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 && s.cyberspace != nil && s.cyberspace.db != nil {
+			if n, err := s.cyberspace.db.RecoverTaskCyberspaceDiscoveryRuns(s.ctx, taskID); err != nil {
+				log.Printf("[cyberspace-discovery] task %s recover discovery runs failed: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[cyberspace-discovery] task %s marked %d interrupted discovery runs retryable", t.ID, n)
+			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
@@ -455,6 +488,7 @@ func (s *Server) Wait(ctx context.Context) error {
 			s.dreamer.wg.Wait()
 		}
 		s.dnslogWG.Wait()
+		s.backgroundWG.Wait()
 		close(done)
 	}()
 	select {
@@ -947,6 +981,36 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/assets", perm.Authenticated, s.attachTaskAssets)
 	s.handle(mux, "DELETE /api/tasks/{id}/assets/{assetID}", perm.Authenticated, s.detachTaskAsset)
 	s.handle(mux, "GET /api/tasks/{id}/intent-assets", perm.Authenticated, s.taskIntentAssets)
+	// Pro-line: auto-extract asset provenance rollback / candidates.
+	s.handle(mux, "POST /api/tasks/{id}/assets/rollback", perm.Authenticated, s.rollbackTaskAssets)
+	s.handle(mux, "GET /api/tasks/{id}/asset-candidates", perm.Authenticated, s.listAssetCandidates)
+	s.handle(mux, "POST /api/tasks/{id}/asset-candidates/{candidateID}/confirm", perm.Authenticated, s.confirmAssetCandidate)
+	s.handle(mux, "POST /api/tasks/{id}/asset-candidates/{candidateID}/reject", perm.Authenticated, s.rejectAssetCandidate)
+	// Pro-line: network-space search candidates / discovery runs / evidence / review.
+	s.handle(mux, "GET /api/tasks/{id}/assets/{assetID}/cyberspace-preview", perm.Authenticated, s.previewCyberspaceAsset)
+	s.handle(mux, "POST /api/tasks/{id}/assets/{assetID}/cyberspace-observation", perm.Authenticated, s.lookupCyberspaceAsset)
+	s.handle(mux, "GET /api/tasks/{id}/cyberspace-candidates", perm.Authenticated, s.listCyberspaceCandidateViews)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/decision", perm.Authenticated, s.decideCyberspaceCandidate)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/result-review", perm.Authenticated, s.reviewCyberspaceCandidateResult)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-candidates/result-reviews", perm.Authenticated, s.reviewCyberspaceCandidateResults)
+	s.handle(mux, "GET /api/tasks/{id}/cyberspace-discovery-runs", perm.Authenticated, s.listTaskCyberspaceDiscoveryRuns)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-discovery/retry", perm.Authenticated, s.retryTaskCyberspaceDiscovery)
+	s.handle(mux, "GET /api/tasks/{id}/cyberspace-evidence", perm.Authenticated, s.listCyberspaceEvidence)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-evidence", perm.Authenticated, s.saveCyberspaceEvidence)
+	s.handle(mux, "POST /api/tasks/{id}/cyberspace-review", perm.Authenticated, s.runCyberspaceReview)
+	// Pro-line: scheduled run window + delivery report + Burp package.
+	s.handle(mux, "PUT /api/tasks/{id}/run-window", perm.Authenticated, s.updateTaskRunWindow)
+	s.handle(mux, "GET /api/tasks/{id}/findings/{finding_id}/delivery-report", perm.Authenticated, s.getFindingDeliveryReport)
+	s.handle(mux, "PUT /api/tasks/{id}/findings/{finding_id}/delivery-report", perm.Authenticated, s.saveFindingDeliveryReport)
+	s.handle(mux, "POST /api/tasks/{id}/findings/{finding_id}/delivery-report/generate", perm.Authenticated, s.generateFindingDeliveryReport)
+	s.handle(mux, "GET /api/tasks/{id}/findings/{finding_id}/burp-package", perm.Authenticated, s.downloadFindingBurpPackage)
+	// Pro-line: cyberspace search provider configuration.
+	s.handle(mux, "GET /api/cyberspace-search/providers", perm.Authenticated, s.listCyberspaceSearch)
+	s.handle(mux, "PUT /api/cyberspace-search/providers/{provider}", perm.Authenticated, s.saveCyberspaceSearch)
+	s.handle(mux, "POST /api/cyberspace-search/test", perm.Authenticated, s.testCyberspaceSearch)
+	// Pro-line: report evaluation endpoints (opt-in via ARTEX_REPORT_EVAL_ENABLED).
+	s.handle(mux, "GET /api/report-eval", perm.Authenticated, s.reportEvalInfo)
+	s.handle(mux, "POST /api/report-eval/{case_id}", perm.Authenticated, s.runReportEvalCase)
 
 	// workspace file manager (over workDir)
 	s.handle(mux, "GET /api/workspace/list", perm.Authenticated, s.wsList)
@@ -1566,6 +1630,11 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
+	// Pro-line run window: outside the schedule the intent cannot be rerun.
+	if t.windowSnapshot().blocksAdmission(t.lifecycleSnapshot(), time.Now()) {
+		writeRerunAdmissionError(w, errRunWindowClosed)
+		return
+	}
 	before, err := t.Store.GetNode(iid)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1605,6 +1674,11 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
+	// Pro-line run window: outside the schedule blocked intents cannot be rerun.
+	if t.windowSnapshot().blocksAdmission(t.lifecycleSnapshot(), time.Now()) {
+		writeRerunAdmissionError(w, errRunWindowClosed)
+		return
+	}
 	intents, err := t.Store.ListByKind(db.KindIntent, 1000000)
 	if err != nil {
 		writeErr(w, 500, err.Error())

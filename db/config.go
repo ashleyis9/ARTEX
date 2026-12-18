@@ -852,6 +852,39 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	return ver, tx.Commit()
 }
 
+// UpgradePromptIfCurrent only replaces the known old default and retains its
+// history (Pro line: reporter prompt template upgrades).
+func (d *DB) UpgradePromptIfCurrent(agentID int64, previous, replacement string) (bool, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var current sql.NullString
+	if err := tx.QueryRow(`SELECT p.template_text FROM agents a LEFT JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1 FOR UPDATE OF a`, agentID).Scan(&current); err != nil {
+		return false, err
+	}
+	if !current.Valid || current.String != previous || previous == replacement {
+		return false, nil
+	}
+	var ver int
+	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); err != nil {
+		return false, err
+	}
+	var pid int64
+	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
+		agentID, ver, replacement, "升级内置复核提示词", "system").Scan(&pid); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 type PromptVersion struct {
 	Version   int       `json:"version"`
 	Template  string    `json:"template_text"`

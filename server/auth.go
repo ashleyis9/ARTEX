@@ -1260,3 +1260,18 @@ func possibleUsername(name string) bool {
 	return name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= db.UsernameMaxChars &&
 		strings.IndexFunc(name, unicode.IsControl) < 0
 }
+
+// newJWTKey generates a new random HS256 signing key (32 chars of keyChars),
+// same shape as the key loadOrCreateJWTKey writes. Pro-line helpers (cyberspace
+// evidence receipts and tests) need to create one without touching disk.
+func newJWTKey() ([]byte, error) {
+	buf := make([]byte, 32)
+	for i := range buf {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(keyChars))))
+		if err != nil {
+			return nil, fmt.Errorf("generate jwt key: %w", err)
+		}
+		buf[i] = keyChars[n.Int64()]
+	}
+	return buf, nil
+}

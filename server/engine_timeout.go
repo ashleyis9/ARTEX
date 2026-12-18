@@ -414,6 +414,20 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 // task-timeout planner words (final goal judgment; no new intents). Waits for the
 // LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool, ledger *agent.BudgetLedger) (met bool) {
+	// Pro-line scheduled run window: outside the window (before start / after the
+	// daily stop) the final planner must not run.
+	window := t.windowSnapshot()
+	if !window.allowed(time.Now()) {
+		return false
+	}
+	if window.policy != nil {
+		ctx = e.execContextFor(ctx, t.ID)
+	}
+	ctx, cancel := t.finalPlannerWindowContext(ctx, window.revision)
+	defer cancel()
+	if ctx.Err() != nil {
+		return false
+	}
 	if e.IsDeleting(t.ID) {
 		return false
 	}

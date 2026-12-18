@@ -80,6 +80,16 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	// Pro-line: backend cyberspace (FOFA/Quake/Shodan/...) passive discovery for
+	// the task target; saves candidates and can auto-schedule tests. No-op when
+	// no provider is configured.
+	if summary := s.runTaskCyberspaceDiscovery(ctx, t); summary.TargetDomain != "" || summary.TargetIP != "" || summary.CandidatesSaved > 0 || len(summary.Warnings) > 0 {
+		message := fmt.Sprintf("网络空间搜索已由后端完成：保存候选 %d 个，自动安排测试 %d 个，任务候选总数 %d 个", summary.CandidatesSaved, summary.AutoScheduled, summary.TotalCandidates)
+		if len(summary.Warnings) > 0 {
+			message += "；" + strings.Join(summary.Warnings, "；")
+		}
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: message})
+	}
 	s.engine.Run(s.ctx, t)
 }
 

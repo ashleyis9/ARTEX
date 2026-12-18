@@ -45,6 +45,9 @@ func (s *Server) hostTools(ctx context.Context) ([]actool.CoreTool, map[string][
 	tools = append(tools, s.dnslogTool())
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // platform operation tools (create/edit skills/tools/MCP, for Auto)
+	// Pro-line: network-space search / candidate list / review tools.
+	tools = append(tools, s.cyberspaceAttackSurfaceTool())
+	tools = append(tools, s.cyberspaceAttackSurfaceCandidateListTool(), s.cyberspaceAttackSurfaceReviewTool())
 	if agent.SandboxContextMissing(ctx) {
 		return tools, nil
 	}
@@ -502,24 +505,47 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // own task may write it, inherited findings stay read-only, and an unknown
 // caller task fails closed.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
+	evidenceQuotes := agent.EvidenceQuotesSchema()
+	evidenceQuotes["description"] = "可选的逐字原文引用（对象数组：traffic_id/side/quote）；也兼容旧式字符串数组（配合 poe_level 用于验证）。只核对 proof/verification 的 HTTP 请求或响应正文，不代表漏洞已确认。"
 	return wrTool("update_finding_report",
-		"Write/update the [detailed report] of a registered vulnerability (full Markdown text, replaces the old content wholesale). Pass as finding_id the id report_finding returned (the number in \"finding recorded: <id>\"). A report should cover: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, and fix recommendations.",
+		findingReportToolDescription,
 		objSchema(map[string]any{
-			"finding_id":       map[string]any{"type": "integer", "description": "target vulnerability id (the id returned by report_finding)"},
-			"report":           strParam("full report text, Markdown format"),
-			"evidence_version": map[string]any{"type": "integer", "description": "evidence version returned by get_finding_traffic; prevents the report from overwriting newer evidence changes"},
+			"finding_id":       map[string]any{"type": "integer", "description": "目标漏洞 id(report_finding 返回的 id)"},
+			"report":           strParam("详细报告全文,Markdown 格式"),
+			"delivery_report":  strParam("与详细报告同次撰写的开发交付报告全文，Markdown 格式；固定二级标题依次为：" + agent.DeliveryReportSectionOrder),
+			"cvss_vector":      strParam("AI 根据证据给出的完整 CVSS 4.0 Base 向量，按 AV/AC/AT/PR/UI/VC/VI/VA/SC/SI/SA 顺序"),
+			"evidence_version": map[string]any{"type": "integer", "description": "get_finding_traffic 返回的证据 version；用于防止报告覆盖新的证据变更"},
 			"poe_level":        map[string]any{"type": "integer", "description": "proof-of-exploitation level 0-4: 1 error/timing/response variation, 2 structural manipulation, 3 actual data extracted, 4 critical impact. L3 is the minimum for verified. Omit or 0 when not proven."},
-			"evidence_quotes":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "exact lines copied from a bound proof/verification response body (get_finding_traffic). Never from memory; the server checks each one verbatim after whitespace normalization."},
+			"evidence_quotes":  evidenceQuotes,
+			"counterevidence":  map[string]any{"type": "string", "description": "可选：尝试过但未成立的路径、反例或与结论冲突的观察"},
 		}, "finding_id", "report"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				EvidenceVersion *int64          `json:"evidence_version"`
 				FindingID       json.RawMessage `json:"finding_id"`
 				Report          string          `json:"report"`
+				DeliveryReport  string          `json:"delivery_report"`
+				CVSSVector      string          `json:"cvss_vector"`
 				PoELevel        *int            `json:"poe_level"`
-				EvidenceQuotes  []string        `json:"evidence_quotes"`
+				EvidenceQuotes  json.RawMessage `json:"evidence_quotes"`
+				Counterevidence *string         `json:"counterevidence"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("report parameters are not valid JSON: " + err.Error()), nil
+			}
+			// evidence_quotes accepts both the Pro structured object array and
+			// the legacy string array used with poe_level verification.
+			var structQuotes []db.FindingEvidenceQuote
+			var stringQuotes []string
+			if len(a.EvidenceQuotes) > 0 && string(a.EvidenceQuotes) != "null" {
+				if json.Unmarshal(a.EvidenceQuotes, &structQuotes) != nil || !quotesHaveText(structQuotes) {
+					structQuotes = nil
+					_ = json.Unmarshal(a.EvidenceQuotes, &stringQuotes)
+				}
+			}
+			if !agent.IsFindingTrafficBindingEnabled() {
+				structQuotes = nil
+			}
 			nodeID := parseProfileID(a.FindingID) // reuses the "number or numeric string" parser
 			if nodeID <= 0 {
 				return actool.Errorf("invalid finding_id"), nil
@@ -530,6 +556,64 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			}
 			if poe < 0 || poe > 4 {
 				return actool.Errorf(fmt.Sprintf("invalid poe_level %d (want 0-4)", poe)), nil
+			}
+			// Pro delivery-report path: both fields together, validated before any
+			// database access so a malformed template is rejected up front.
+			if a.DeliveryReport != "" || a.CVSSVector != "" {
+				if strings.TrimSpace(a.DeliveryReport) == "" || a.EvidenceVersion == nil {
+					return actool.Errorf("交付报告和 evidence_version 必填"), nil
+				}
+				vector, ok := normalizeCVSS4BaseVector(a.CVSSVector)
+				if !ok {
+					return actool.Errorf("CVSS 4.0 Base 向量无效"), nil
+				}
+				if err := validateDeliveryReportTemplate(a.DeliveryReport, vector); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				notFound := actool.Errorf(fmt.Sprintf("no vulnerability record found for finding_id=%d (register it with report_finding first)", nodeID))
+				findingID, err := s.m.pg.FindingIDByNodeID(nodeID)
+				if errors.Is(err, sql.ErrNoRows) {
+					return notFound, nil
+				}
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				finding, err := s.m.pg.GetFinding(findingID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if finding == nil {
+					return notFound, nil
+				}
+				if err := s.findingReportWritableByCaller(ctx, finding); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				narrative := normalizeDeliveryNarrative(a.DeliveryReport, false)
+				deliveryReport, appendErr := s.appendDeliveryTrafficEvidence(ctx, findingID, *a.EvidenceVersion, narrative)
+				if appendErr != nil {
+					return actool.Errorf("附加完整 HTTP 流量证据失败：" + appendErr.Error()), nil
+				}
+				n, err := s.m.pg.SetFindingReportsByNodeID(ctx, nodeID, a.Report, deliveryReport, vector, *a.EvidenceVersion)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if n == 0 {
+					return notFound, nil
+				}
+				if structQuotes != nil || a.Counterevidence != nil {
+					if err := s.evidenceStore().UpdateFindingEvidence(ctx, findingID, &structQuotes, a.Counterevidence); err != nil {
+						return actool.Errorf(err.Error()), nil
+					}
+				}
+				// Verification (BaaRai): assess against bound proof traffic when the
+				// caller declares a POE level.
+				if a.PoELevel != nil {
+					status, note := s.assessFindingVerification(ctx, findingID, poe, stringQuotes)
+					if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
+						return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
+					}
+				}
+				return actool.Text(fmt.Sprintf("finding %d reports updated (detailed %d chars, delivery %d chars including original traffic)", nodeID, len(a.Report), len(a.DeliveryReport))), nil
 			}
 			notFound := actool.Errorf(fmt.Sprintf("no vulnerability record found for finding_id=%d (register it with report_finding first)", nodeID))
 			findingID, err := s.m.pg.FindingIDByNodeID(nodeID)
@@ -560,9 +644,14 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if n == 0 {
 				return notFound, nil
 			}
+			if structQuotes != nil || a.Counterevidence != nil {
+				if err := s.evidenceStore().UpdateFindingEvidence(ctx, findingID, &structQuotes, a.Counterevidence); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			}
 			// The report is saved above; verification only decides the status. A
 			// downgrade is recorded and reported, never used to drop the report.
-			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
+			status, note := s.assessFindingVerification(ctx, findingID, poe, stringQuotes)
 			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
@@ -574,6 +663,16 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			}
 			return actool.Text(msg), nil
 		})
+}
+
+// quotesHaveText reports whether any structured quote carries a non-empty text.
+func quotesHaveText(qs []db.FindingEvidenceQuote) bool {
+	for _, q := range qs {
+		if strings.TrimSpace(q.Quote) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
@@ -617,6 +716,19 @@ func (s *Server) seedOrchestrationTools() {
 			bindings = json.RawMessage(`["worker","pentest"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+	}
+	// Pro-line cyberspace tools: search is bound to worker (and pentest/auto default
+	// via the per-agent binding rows below); candidate list/review stay worker-bound.
+	workerAgents, _ := json.Marshal([]string{"worker"})
+	for _, t := range []actool.CoreTool{s.cyberspaceAttackSurfaceTool(), s.cyberspaceAttackSurfaceCandidateListTool(), s.cyberspaceAttackSurfaceReviewTool()} {
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			log.Printf("[tools] %s schema encoding failed: %v", t.Name(), err)
+			continue
+		}
+		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, workerAgents); err != nil {
+			log.Printf("[tools] %s initialization failed: %v", t.Name(), err)
+		}
 	}
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
@@ -947,49 +1059,8 @@ func (s *Server) reseedWorkerPrompt() {
 	log.Printf("[prompts] worker prompt: appended a new default version (evidence quotes output lines only, the command goes in detail, one-time)")
 }
 
-// reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
-// That tool is read-only and "does not depend on the capture switch": manually bound evidence is readable whether auto-binding is on or off. If this said
-// "read only when auto-binding is enabled", with the default-off config the reporter would not pass evidence_version,
-// SetFindingReportVersionByNodeID would then write -1 with legacy semantics, and the vulnerability details and Markdown export
-// would be stuck on "evidence changed, report needs updating" forever, with no UI entry able to clear it.
-const reporterToolCallMessage = "A vulnerability was just registered via report_finding. Read finding_id (the standalone vulnerability record ID) and finding_node_id (the exploration node ID) from the returned JSON, " +
-	"then read the current evidence list and its version with get_finding_traffic(finding_id) first (an empty list is normal — write the report as usual); " +
-	"if your run instructions enable auto-binding, verify and associate this vulnerability's traffic before reading. Use finding_node_id for node details." +
-	"Finally call update_finding_report(finding_id=finding_node_id, report, evidence_version=the version actually read) to save; " +
-	"evidence_version must be passed, or the report will be permanently marked as needing an update. Do not mix up the two kinds of id."
-
-// Legacy trigger message (0.3.8 and earlier). Only records still matching it verbatim are migrated/overwritten; user-modified ones stay as-is.
-const reporterToolCallMessageV1 = "A vulnerability was just registered via report_finding. Take finding_id out of the trigger context" +
-	" (the number in the tool's returned \"finding recorded: <id>\") and the task id, write that vulnerability's detailed report per your duties," +
-	" and finally call update_finding_report(finding_id, report) to save it."
-
-// upgradeReporterTriggerMessage refreshes reporter trigger messages that still carry the default copy in old DBs to the new version.
-// seedReporterAgent is guarded by reporter_agent_seed_v1 and only writes the trigger when creating the agent, so
-// upgraded DBs never got the new copy — seedFindingTrafficTools backfilled the tool schema with
-// evidence_version, but nothing told the reporter to use it. One-time, and it only overwrites unmodified copy.
-func (s *Server) upgradeReporterTriggerMessage() {
-	const flag = "reporter_trigger_evidence_version_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt once
-	triggers, err := s.m.pg.ListTriggersFor("reporter")
-	if err != nil {
-		log.Printf("[reporter] failed to read triggers: %v", err)
-		return
-	}
-	for _, t := range triggers {
-		if !t.OnToolCall || t.ToolCallMessage != reporterToolCallMessageV1 {
-			continue // user-modified or not a finding trigger — leave it alone.
-		}
-		t.ToolCallMessage = reporterToolCallMessage
-		if err := s.m.pg.UpdateTrigger(t); err != nil {
-			log.Printf("[reporter] failed to upgrade trigger message: %v", err)
-			return
-		}
-		log.Printf("[reporter] trigger message upgraded to read and return evidence_version")
-	}
-}
+// (reporterToolCallMessage / reporterToolCallMessageV1 and the trigger-message
+// upgrade live in reporter_delivery_upgrade.go, ported from the Pro line.)
 
 // seedReporterAgent presets a "report writer" custom agent (builtin=false, editable/deletable in the UI):
 // it binds update_finding_report + the task-query tools and carries a trigger that fires "whenever report_finding is called"

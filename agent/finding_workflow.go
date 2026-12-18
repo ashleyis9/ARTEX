@@ -44,6 +44,25 @@ func findingTrafficBindingEnabled() bool {
 	return f != nil && f()
 }
 
+// IsFindingTrafficBindingEnabled reports whether automatic finding traffic
+// binding is on (Pro line: exported form used by the server report tools).
+func IsFindingTrafficBindingEnabled() bool { return findingTrafficBindingEnabled() }
+
+// EvidenceQuotesSchema is the report_finding / update_finding_report
+// evidence_quotes parameter schema (Pro line: bounded verbatim quotes from
+// bound traffic snapshots, machine-checked against the snapshot body).
+func EvidenceQuotesSchema() map[string]any {
+	return map[string]any{
+		"type": "array", "maxItems": 16,
+		"description": "可选的逐字原文引用；traffic_id 必须对应本次 traffic_refs 或 evidence_hint_id 携带的真实流量。只核对 proof/verification 的 HTTP 请求或响应正文，不代表漏洞已确认。",
+		"items": obj(map[string]any{
+			"traffic_id": str("本次绑定的真实流量 ID"),
+			"side":       map[string]any{"type": "string", "enum": []string{"request", "response"}},
+			"quote":      map[string]any{"type": "string", "minLength": 8, "maxLength": 2048},
+		}, "traffic_id", "side", "quote"),
+	}
+}
+
 var (
 	trafficCaptureMu   sync.RWMutex
 	trafficCaptureHook func() bool

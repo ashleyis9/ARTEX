@@ -147,6 +147,10 @@ type Engine struct {
 	workMu sync.Mutex
 	work   map[int64]*workExecution
 
+	// Pro-line coverage gate (coverage_gate.go): taskID -> *int, bounded
+	// auto-continuation rounds used to avoid stopping on premature goal completion.
+	coverageGates sync.Map
+
 	// steerBox queues planner course-corrections for a running work (keyed by intent
 	// id). The worker's PreToolUse hook drains it before its next tool call and hands
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
@@ -1167,6 +1171,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if err == nil && !open {
 			t.drainTriggers() // discard accumulated done/finding triggers to avoid unbounded growth in long goalless sessions
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				// Pro-line coverage gate: instead of settling done while the in-scope
+				// asset coverage is still below target, add a bounded continuation round.
+				if e.tryCoverageGate(t) {
+					return
+				}
 				// Frontier drained and no running intents → settle. Use the Guarded variant for
 				// the CAS, to avoid stepping on concurrent pause/delete/timeout-settlement state transitions.
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done", ""); err != nil {
@@ -1252,6 +1261,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
 		case met:
+			// Pro-line coverage gate: goals met but asset coverage below target —
+			// keep the task running with a bounded batch of coverage intents.
+			if e.tryCoverageGate(t) {
+				log.Printf("[planner] task %s goals met but coverage below target, continuing", t.ID)
+				return
+			}
 			log.Printf("[planner] task %s judged all goals met: %q", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {

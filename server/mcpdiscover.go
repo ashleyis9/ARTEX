@@ -33,13 +33,22 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 		if m.URL == "" {
 			return nil, fmt.Errorf("http transport is missing a URL")
 		}
-		// env map doubles as HTTP headers (e.g. Authorization).
-		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
+		// env map doubles as HTTP headers (e.g. Authorization). Pro line: resolve
+		// ${ARTEX_MCP_SECRET_...} references against the environment first.
+		env, err := resolveMCPEnv(m.Env)
+		if err != nil {
+			return nil, err
+		}
+		return mcphttp.New(ctx, m.Name, m.URL, env, m.Insecure, m.TimeoutSeconds)
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse transport is missing a URL")
 		}
-		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		env, err := resolveMCPEnv(m.Env)
+		if err != nil {
+			return nil, err
+		}
+		return mcphttp.NewSSE(ctx, m.Name, m.URL, env, m.Insecure)
 	default:
 		return nil, fmt.Errorf("unknown transport %q", m.Transport)
 	}
@@ -78,7 +87,11 @@ func connectLocalStdioMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivile
 	if err != nil {
 		return nil, err
 	}
-	return mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, jsonStrMap(m.Env)), args...)
+	env, err := resolveMCPEnv(m.Env)
+	if err != nil {
+		return nil, err
+	}
+	return mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, env), args...)
 }
 
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
