@@ -457,6 +457,18 @@ func (s *sink) Request(f *mproxy.Flow) {
 	if s.t == nil || f.Request == nil || f.Request.URL == nil {
 		return
 	}
+	// Pro-line WAF pacing: wait on the per-host cooldown and rotate the
+	// User-Agent while the host is blocked, before forwarding or rewriting.
+	if s.t.waf != nil {
+		host := f.Request.URL.Hostname()
+		s.t.waf.Wait(host)
+		if s.t.waf.IsBlocked(host) {
+			if f.Request.Header == nil {
+				f.Request.Header = make(http.Header)
+			}
+			f.Request.Header.Set("User-Agent", randomWAFUserAgent(f.Request.Header.Get("User-Agent")))
+		}
+	}
 	// Strip the internal replay bypass header unconditionally before forwarding
 	// or running rules; honour it only when its value matches a registered nonce.
 	if nonce, present := takeReplayNonce(f.Request.Header); present && consumeReplayNonce(nonce) {
@@ -521,6 +533,18 @@ func (s *sink) Response(f *mproxy.Flow) {
 			s.t.forgetFlowTask(f)
 		}
 		return
+	}
+	// Pro-line WAF observation: record the response against the per-host guard
+	// and rotate egress proxies when a block is confirmed.
+	if s.t != nil && s.t.waf != nil && f.Request.URL != nil {
+		body := ""
+		if len(f.Response.Body) > 0 {
+			body = string(f.Response.Body)
+		}
+		state := s.t.waf.Observe(f.Request.URL.Hostname(), f.Response.StatusCode, body, f.Response.Header.Get("Content-Type"))
+		if state.Blocked {
+			s.t.rotateUpstreamOnWAF()
+		}
 	}
 	if _, bypassed := s.bypass.LoadAndDelete(keyOf(f)); bypassed {
 		s.t.record(f)

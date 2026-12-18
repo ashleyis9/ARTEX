@@ -391,10 +391,11 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 }
 
 type RecordFindingInput struct {
-	TaskID, ExplorationID, IntentID                      int64
-	VulnClass, Name, Severity, Summary, Evidence, Worker string
-	Counterevidence, ConfidenceRationale                 string // optional; "" = not given
-	AssetIDs                                             []int64
+	TaskID, ExplorationID, IntentID                                   int64
+	VulnClass, Name, Severity, Summary, Evidence, Worker              string
+	Counterevidence, ConfidenceRationale, EvidenceCheckStatus, EvidenceCheckNote string
+	AssetIDs                                                          []int64
+	EvidenceQuotes                                                    []FindingEvidenceQuote
 }
 
 type RecordedFinding struct {
@@ -434,12 +435,27 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, err
 		}
 	}
+	if in.EvidenceCheckStatus == "" {
+		in.EvidenceCheckStatus = EvidenceCheckNotAssessed
+	}
+	if in.EvidenceQuotes == nil {
+		in.EvidenceQuotes = []FindingEvidenceQuote{}
+	}
+	quotesJSON, err := json.Marshal(in.EvidenceQuotes)
+	if err != nil {
+		return nil, err
+	}
 	// The severity comes from the model as free text. Store the canonical level
 	// ("High" -> "high"): the severity counters and the min_severity filter of
 	// the notification channels compare it exactly.
 	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
 	in.Name = ResolveFindingName(in.Name, in.Summary, in.VulnClass)
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	payload, _ := json.Marshal(map[string]any{
+		"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary,
+		"evidence":        map[string]any{"by": in.Worker, "poc": in.Evidence},
+		"counterevidence": in.Counterevidence, "evidence_quotes": in.EvidenceQuotes,
+		"evidence_check_status": in.EvidenceCheckStatus, "evidence_check_note": in.EvidenceCheckNote,
+	})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -460,8 +476,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,evidence_check_status,evidence_check_note,evidence_quotes)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.Counterevidence, in.ConfidenceRationale, in.EvidenceCheckStatus, in.EvidenceCheckNote, string(quotesJSON)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Register a push event in the **same transaction**: committing guarantees
@@ -483,7 +499,6 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, o
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }
