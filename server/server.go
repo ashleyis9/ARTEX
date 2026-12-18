@@ -2094,6 +2094,10 @@ type createTaskReq struct {
 	// Credentials: test accounts declared at creation (#3). An empty password means
 	// "agent generates": the agent registers that account and records it back.
 	Credentials []taskCredentialReq `json:"credentials,omitempty"`
+	// Pro-line: optional scheduled run window + cyberspace search provider selection.
+	RunWindow               *db.TaskRunWindow `json:"run_window,omitempty"`
+	CyberspaceProviderIDs   []string          `json:"cyberspace_provider_ids"`
+	CyberspaceSearchEnabled bool              `json:"cyberspace_search_enabled"`
 }
 
 type taskCredentialReq struct {
@@ -2107,6 +2111,29 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	// Pro-line: validate cyberspace provider selection and scheduled run window.
+	if !validTaskCyberspaceProviderIDs(req.CyberspaceProviderIDs) {
+		writeErr(w, http.StatusBadRequest, "任务搜索引擎选项无效或重复")
+		return
+	}
+	if req.CyberspaceSearchEnabled {
+		if len(req.CyberspaceProviderIDs) == 0 {
+			writeErr(w, http.StatusBadRequest, "红队专项至少需要选择一个可用搜索来源")
+			return
+		}
+	} else if len(req.CyberspaceProviderIDs) > 0 {
+		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源")
+		return
+	}
+	window, err := db.ValidateTaskRunWindow(req.RunWindow)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if window != nil && !window.IsDailyPause() && !window.PauseTime(time.Now()).After(time.Now()) {
+		writeErr(w, http.StatusBadRequest, "自动暂停时间必须晚于当前时间")
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -2173,6 +2200,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		TargetGate:          req.TargetGate,
 		Turbo:               req.Turbo == nil || *req.Turbo,
 		TurboChangedBy:      s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
+		RunWindow:             window,
+		CyberspaceProviderIDs: req.CyberspaceProviderIDs,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -4474,6 +4503,10 @@ func (s *Server) settingsPayload() map[string]any {
 		// Experimental: noa model-driven context compaction (default off). When on, noa takes over context
 		// compaction for the platform's four agent kinds, replacing built-in compaction; read once per run, applies to runs started afterwards.
 		"noa_compaction": s.m.NoaCompactionEnabled(),
+		// Pro-line AI auto-assist toggles (read per planner round; no agent rebuild).
+		"auto_surface_enabled": s.m.AutoSurfaceEnabled(),
+		"auto_advisor_enabled": s.m.AutoAdvisorEnabled(),
+		"auto_chain_enabled":   s.m.AutoChainEnabled(),
 		// Vulnerability IM push global settings. Channels are standalone resources managed via /api/notify/*;
 		// only the three items that "apply to all channels" live here.
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
@@ -4564,6 +4597,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TriageMinConfidence *float64 `json:"triage_min_confidence"`
 		// Experimental: noa context compaction switch (default off); read per run, applies to runs started afterwards, no agent rebuild needed.
 		NoaCompaction *bool `json:"noa_compaction"`
+		// Pro-line AI auto-assist toggles.
+		AutoSurface *bool `json:"auto_surface_enabled"`
+		AutoAdvisor *bool `json:"auto_advisor_enabled"`
+		AutoChain   *bool `json:"auto_chain_enabled"`
 		notifySettingsPatch
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
@@ -4666,6 +4703,25 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// The resolver is read per run; toggling takes effect immediately for runs started afterwards, no applyLLM rebuild needed.
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// Pro-line AI auto-assist toggles: read per planner round.
+	if req.AutoSurface != nil {
+		if err := s.m.pg.SetBool(settingAutoSurface, *req.AutoSurface); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutoAdvisor != nil {
+		if err := s.m.pg.SetBool(settingAutoAdvisor, *req.AutoAdvisor); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutoChain != nil {
+		if err := s.m.pg.SetBool(settingAutoChain, *req.AutoChain); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

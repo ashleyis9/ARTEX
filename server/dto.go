@@ -76,6 +76,8 @@ type TaskDTO struct {
 	RunWindowRevision int64             `json:"run_window_revision"`
 	RunWindowStatus   string            `json:"run_window_status,omitempty"`
 	RunWindowNextAt   string            `json:"run_window_next_at,omitempty"`
+	DeadlineAt        string            `json:"deadline_at,omitempty"`
+	ReportStatus      string            `json:"report_status,omitempty"` // writing | complete; scheduled pause only
 	// Planner recovery state; task detail only, absent without a planner_progress row.
 	Planning *PlanningDTO `json:"planning,omitempty"`
 }
@@ -206,6 +208,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		RunWindowRevision:   window.revision,
 		RunWindowStatus:     windowStatus,
 		RunWindowNextAt:     nextAt,
+		DeadlineAt:          completedRFC(lifecycle.DeadlineAt),
 	}
 }
 
