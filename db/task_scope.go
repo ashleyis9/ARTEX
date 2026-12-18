@@ -32,6 +32,8 @@ type TaskScope struct {
 	Value              string `json:"value,omitempty"`
 	Source             string `json:"source"`
 	Reason             string `json:"reason,omitempty"`
+	CreatedByStep      string `json:"created_by_step,omitempty"`
+	TrafficID          string `json:"traffic_id,omitempty"`
 	Expanded           bool   `json:"expanded,omitempty"`
 	ApprovedByOperator bool   `json:"approved_by_operator"`
 }
@@ -105,8 +107,8 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 		src = "auto"
 	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator, created_by_step, traffic_id)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10,$11,$12)
 ON CONFLICT DO NOTHING`
 	if ts.ApprovedByOperator {
 		// Operator or Turbo path may promote an existing unapproved coverage row to
@@ -114,15 +116,15 @@ ON CONFLICT DO NOTHING`
 		// never enter this branch and always use ON CONFLICT DO NOTHING with false.
 		if src == "manual" {
 			query = `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator, created_by_step, traffic_id)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true,$9,$10)
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
 DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE
 WHERE NOT task_scope.approved_by_operator OR task_scope.source <> 'manual' OR task_scope.expanded`
 		} else {
 			query = `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator, created_by_step, traffic_id)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true,$9,$10)
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
 DO UPDATE SET
 	approved_by_operator = TRUE,
@@ -137,14 +139,14 @@ WHERE NOT task_scope.approved_by_operator OR task_scope.expanded`
 	)
 	if ts.ApprovedByOperator {
 		if s.tx != nil {
-			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.CreatedByStep, ts.TrafficID)
 		} else {
-			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.CreatedByStep, ts.TrafficID)
 		}
 	} else if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false, ts.CreatedByStep, ts.TrafficID)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false, ts.CreatedByStep, ts.TrafficID)
 	}
 	if err != nil {
 		return false, err

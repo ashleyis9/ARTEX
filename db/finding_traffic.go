@@ -48,6 +48,21 @@ type TrafficRef struct {
 	Note      string `json:"note"`
 }
 
+// FindingEvidenceQuote is one bounded verbatim quote from a bound traffic
+// snapshot. EvidenceCheck* are the three states of the machine quote check.
+type FindingEvidenceQuote struct {
+	TrafficID  string `json:"traffic_id,omitempty"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	Side       string `json:"side"`
+	Quote      string `json:"quote"`
+}
+
+const (
+	EvidenceCheckMatched     = "matched"
+	EvidenceCheckUnmatched   = "unmatched"
+	EvidenceCheckNotAssessed = "not_assessed"
+)
+
 func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 	out := make([]TrafficRef, 0, len(refs))
 	seen := map[string]bool{}
