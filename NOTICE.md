@@ -4,7 +4,7 @@
 
 ## 项目来源
 
-本仓库是 ARTEX 的独立修改版本，基于 [wpsec/ARTEX-Pro](https://github.com/wpsec/ARTEX-Pro) 及其继承的原始 ARTEX 项目源码继续开发。原始 ARTEX 由 Autumn-27 创建。当前仓库由 **huocai250** 独立维护代码、版本和发布；本仓库不是原项目的官方发布渠道，也不代表原作者或原项目背书。
+本仓库（GO PRO）是 ARTEX 的独立修改版本，基于 [wpsec/ARTEX-Pro](https://github.com/wpsec/ARTEX-Pro) 及其继承的原始 ARTEX 项目源码继续开发。原始 ARTEX 由 Autumn-27 创建。当前仓库由 **huocai250** 独立维护代码、版本和发布；本仓库不是原项目的官方发布渠道，也不代表原作者或原项目背书。
 
 原项目作者、贡献者及第三方的版权、商标和其他权利仍归各自权利人所有。本声明用于说明项目来源和维护关系，不转让或重新声明这些权利。请保留源码中已有的版权与许可声明。
 
@@ -17,3 +17,5 @@
 ## 修改标记
 
 本仓库在原始 ARTEX 源码基础上持续修改；本声明所列的衍生关系和许可信息于 **2026-12-18** 更新。详细修改记录以仓库的 Git 历史和 [CHANGELOG.md](CHANGELOG.md) 为准。主要修改包括移除底层执行限制、增加自动辅助与跨平台一键安装器，以及在 Kali 部署包中补充 ZAP、sqlmap、ffuf、nuclei 等外部工具。
+
+GO PRO 为本合并版使用的产品名（界面、安装器与启动横幅），基于 BaaRai/ARTEX 与 huocai250/ARTEX-Pro 功能合并。

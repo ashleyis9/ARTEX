@@ -227,7 +227,7 @@ func runPrincipalTable(t *testing.T, f *principalFixture) {
 		user      *db.User
 		method    AuthMethod
 	}{
-		{"ARTEX", artexTok, f.artex, AuthPassword},
+		{"GO PRO", artexTok, f.artex, AuthPassword},
 		{"alice", aliceTok, f.alice, AuthPassword},
 		{"legacy token", legacy, f.artex, AuthLegacyToken},
 	} {
@@ -312,8 +312,8 @@ func TestPrincipalNotSetByRequest(t *testing.T) {
 		r.AddCookie(&http.Cookie{Name: "artex_token", Value: artexTok})
 		r.Header.Set("Content-Type", "application/json")
 	}
-	body := `{"id":1,"user_id":1,"username":"ARTEX","approver":"ARTEX","principal":{"UserID":1,"Username":"ARTEX"}}`
-	query := "?token=" + artexTok + "&access_token=" + artexTok + "&username=ARTEX&user_id=1"
+	body := `{"id":1,"user_id":1,"username":"GO PRO","approver":"GO PRO","principal":{"UserID":1,"Username":"GO PRO"}}`
+	query := "?token=" + artexTok + "&access_token=" + artexTok + "&username=GO+PRO&user_id=1"
 
 	for _, bearer := range []string{"", aliceTok} {
 		r := httptest.NewRequest("GET", "/api/me"+query, strings.NewReader(body))
@@ -477,7 +477,7 @@ func TestRequirePermResolvesExemptPath(t *testing.T) {
 		t.Errorf("bad token: status %d, want 401", got)
 	}
 	if got := status(tok); got != 204 || p.UserID != 1 || p.Username != artexUsername {
-		t.Errorf("good token: status %d principal %+v, want 204 and ARTEX", got, p)
+		t.Errorf("good token: status %d principal %+v, want 204 and GO PRO", got, p)
 	}
 	s.sessCache.revokedAll()
 	store.err = errors.New("db down")

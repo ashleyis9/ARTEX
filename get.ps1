@@ -1,6 +1,6 @@
-﻿# ARTEX-Pro 全平台懒人安装器（Windows 10/11 x64；ARM64 使用系统 x64 仿真运行 amd64 包）。
-# 默认安装完整版：ARTEX + 便携 PostgreSQL + ZAP/JRE/MCP + sqlmap + ffuf + nuclei。
-# 用法：irm https://raw.githubusercontent.com/huocai250/ARTEX-Pro/main/get.ps1 | iex
+﻿# GO PRO 全平台懒人安装器（Windows 10/11 x64；ARM64 使用系统 x64 仿真运行 amd64 包）。
+# 默认安装完整版：GO PRO + 便携 PostgreSQL + ZAP/JRE/MCP + sqlmap + ffuf + nuclei。
+# 用法：irm https://raw.githubusercontent.com/baarai/GO-PRO/main/get.ps1 | iex
 # 可用 ARTEX_* 环境变量覆盖配置：ARTEX_BUNDLE=full|lite、ARTEX_HOME、ARTEX_VERSION 等。
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -11,10 +11,10 @@ function Write-Ok([string]$Message) { Write-Host "[+] $Message" -ForegroundColor
 function Write-Warn([string]$Message) { Write-Host "[!] $Message" -ForegroundColor Yellow }
 
 $RepoOwner = if ($env:ARTEX_REPO_OWNER) { $env:ARTEX_REPO_OWNER } else { 'huocai250' }
-$RepoName = if ($env:ARTEX_REPO_NAME) { $env:ARTEX_REPO_NAME } else { 'ARTEX-Pro' }
+$RepoName = if ($env:ARTEX_REPO_NAME) { $env:ARTEX_REPO_NAME } else { 'GO-PRO' }
 $Version = if ($env:ARTEX_VERSION) { $env:ARTEX_VERSION } else { '0.3.21' }
 $Bundle = if ($env:ARTEX_BUNDLE) { $env:ARTEX_BUNDLE } else { 'full' }
-$InstallHome = if ($env:ARTEX_HOME) { [IO.Path]::GetFullPath($env:ARTEX_HOME) } else { Join-Path $env:LOCALAPPDATA 'ARTEX-Pro' }
+$InstallHome = if ($env:ARTEX_HOME) { [IO.Path]::GetFullPath($env:ARTEX_HOME) } else { Join-Path $env:LOCALAPPDATA 'GO PRO' }
 $BindAddr = if ($env:ARTEX_BIND) { $env:ARTEX_BIND } else { '127.0.0.1' }
 $HttpPort = if ($env:ARTEX_HTTP_PORT) { $env:ARTEX_HTTP_PORT } else { '8787' }
 $ProxyPort = if ($env:ARTEX_PROXY_PORT) { $env:ARTEX_PROXY_PORT } else { '8788' }
@@ -28,7 +28,7 @@ $argv = @($args)
 for ($i = 0; $i -lt $argv.Count; $i++) {
     switch -Regex ($argv[$i]) {
         '^(-h|--help|-Help)$' {
-            Write-Host 'ARTEX-Pro 懒人安装器（Windows）'
+            Write-Host 'GO PRO 懒人安装器（Windows）'
             Write-Host '环境变量：ARTEX_VERSION、ARTEX_HOME、ARTEX_BUNDLE=full|lite、ARTEX_PG_DSN、'
             Write-Host 'ARTEX_HTTP_PORT、ARTEX_PROXY_PORT、ARTEX_DB_PORT、ARTEX_BIND、ARTEX_NO_START=1、'
             Write-Host 'ARTEX_NO_AUTOSTART=1、ARTEX_FOREGROUND=1、ARTEX_DOWNLOAD_BASE。'
@@ -60,7 +60,7 @@ $arch = switch ($osArch) {
 }
 
 $tag = "v$Version"
-$asset = "artex-pro-$Version-$Bundle-windows-$arch.zip"
+$asset = "go-pro-$Version-$Bundle-windows-$arch.zip"
 $downloadBase = if ($env:ARTEX_DOWNLOAD_BASE) { $env:ARTEX_DOWNLOAD_BASE.TrimEnd('/') } else { "https://github.com/$RepoOwner/$RepoName/releases/download/$tag" }
 
 $app = Join-Path $InstallHome 'app'
@@ -115,7 +115,7 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
 
 try {
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    Write-Info "下载 ARTEX-Pro $Version $Bundle 版（windows/$arch）"
+    Write-Info "下载 GO PRO $Version $Bundle 版（windows/$arch）"
     Save-RemoteFile "$downloadBase/$asset" (Join-Path $tmp $asset)
     Save-RemoteFile "$downloadBase/SHA256SUMS" (Join-Path $tmp 'SHA256SUMS')
     $sums = Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS') -Encoding ASCII
@@ -250,7 +250,7 @@ try {
     if ($NoAutostart -or $NoStart) {
         Write-Info '按参数跳过注册开机自启'
     } else {
-        $taskName = 'ARTEX-Pro'
+        $taskName = 'GO PRO'
         $tr = "cmd.exe /d /c `"`"$startBat`"`""
         & schtasks.exe /Create /TN $taskName /TR $tr /SC ONLOGON /RL LIMITED /F | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -258,20 +258,20 @@ try {
             $startup = [Environment]::GetFolderPath('Startup')
             if ($startup) {
                 New-Item -ItemType Directory -Path $startup -Force | Out-Null
-                Write-Utf8NoBom (Join-Path $startup 'ARTEX-Pro.cmd') "@echo off`r`nstart `"ARTEX-Pro`" /min cmd.exe /d /c `"`"$startBat`"`"`r`n"
+                Write-Utf8NoBom (Join-Path $startup 'GO PRO.cmd') "@echo off`r`nstart `"GO PRO`" /min cmd.exe /d /c `"`"$startBat`"`"`r`n"
             }
-        } else { Write-Ok '已注册登录自启动任务 ARTEX-Pro' }
+        } else { Write-Ok '已注册登录自启动任务 GO PRO' }
     }
 
     $shell = New-Object -ComObject WScript.Shell
     foreach ($folder in @([Environment]::GetFolderPath('Desktop'), (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'))) {
         try {
             if ($folder -and (Test-Path -LiteralPath $folder)) {
-                $shortcut = $shell.CreateShortcut((Join-Path $folder 'ARTEX-Pro.lnk'))
+                $shortcut = $shell.CreateShortcut((Join-Path $folder 'GO PRO.lnk'))
                 $shortcut.TargetPath = $startBat
                 $shortcut.WorkingDirectory = $app
                 $shortcut.WindowStyle = 7
-                $shortcut.Description = 'ARTEX-Pro 安全测试平台'
+                $shortcut.Description = 'GO PRO 安全测试平台'
                 $shortcut.Save()
             }
         } catch { Write-Warn "创建快捷方式失败（$folder）：$($_.Exception.Message)" }
@@ -283,12 +283,12 @@ try {
         exit 0
     }
     if ($Foreground) {
-        Write-Info '前台启动 ARTEX-Pro（Ctrl-C 停止）'
+        Write-Info '前台启动 GO PRO（Ctrl-C 停止）'
         & $startBat
         exit $LASTEXITCODE
     }
 
-    Write-Info '启动 ARTEX-Pro'
+    Write-Info '启动 GO PRO'
     Start-Process -FilePath 'cmd.exe' -ArgumentList '/d', '/c', "`"$startBat`"" -WindowStyle Hidden
     $healthHost = if ($BindAddr -in @('0.0.0.0', '::')) { '127.0.0.1' } else { $BindAddr }
     $healthy = $false
@@ -302,10 +302,10 @@ try {
         Write-Warn '健康检查失败；最近 ARTEX 日志：'
         if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 50 -ErrorAction SilentlyContinue | Out-Host }
         if (Test-Path -LiteralPath $pgLog) { Write-Warn 'PostgreSQL 日志：'; Get-Content -LiteralPath $pgLog -Tail 30 -ErrorAction SilentlyContinue | Out-Host }
-        throw 'ARTEX-Pro 未能在预期时间内启动'
+        throw 'GO PRO 未能在预期时间内启动'
     }
 
-    Write-Ok "ARTEX-Pro $Version $Bundle 版已启动"
+    Write-Ok "GO PRO $Version $Bundle 版已启动"
     Write-Host "  初始化管理员：http://127.0.0.1:$HttpPort/setup"
     Write-Host "  访问地址：    http://127.0.0.1:$HttpPort"
     Write-Host "  安装目录：    $InstallHome"

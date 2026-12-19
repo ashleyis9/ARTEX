@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# ARTEX-Pro 全平台懒人安装器（Linux / macOS）。
-# 默认安装完整版：ARTEX + 便携 PostgreSQL + ZAP/JRE + sqlmap + ffuf + nuclei。
+# GO PRO 全平台懒人安装器（Linux / macOS）。
+# 默认安装完整版：GO PRO + 便携 PostgreSQL + ZAP/JRE + sqlmap + ffuf + nuclei。
 # 无需 Docker 或预装 Go/Node/Java/PostgreSQL。
 set -Eeuo pipefail
 
 REPO_OWNER="${ARTEX_REPO_OWNER:-huocai250}"
-REPO_NAME="${ARTEX_REPO_NAME:-ARTEX-Pro}"
+REPO_NAME="${ARTEX_REPO_NAME:-GO-PRO}"
 VERSION="${ARTEX_VERSION:-0.3.21}"
 BUNDLE="${ARTEX_BUNDLE:-full}"
-INSTALL_HOME="${ARTEX_HOME:-$HOME/.artex-pro}"
+INSTALL_HOME="${ARTEX_HOME:-$HOME/.go-pro}"
 BIND_ADDR="${ARTEX_BIND:-127.0.0.1}"
 HTTP_PORT="${ARTEX_HTTP_PORT:-8787}"
 PROXY_PORT="${ARTEX_PROXY_PORT:-8788}"
@@ -26,14 +26,14 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ARTEX-Pro 懒人一键安装器（Linux / macOS）
+GO PRO 懒人一键安装器（Linux / macOS）
 
-默认：安装当前脚本版本的完整版到 ~/.artex-pro，自带数据库与安全工具，
+默认：安装当前脚本版本的完整版到 ~/.go-pro，自带数据库与安全工具，
 生成配置、启动服务并注册开机自启；无需 Docker、Go、Node、Java、PostgreSQL。
 
 常用参数（也可用同名 ARTEX_* 环境变量）：
   --version <X.Y.Z[-rc.N]>   指定 Release 版本（默认 0.3.21）
-  --dir <路径>               安装目录（默认 ~/.artex-pro）
+  --dir <路径>               安装目录（默认 ~/.go-pro）
   --full / --lite            完整版（默认，内置全部工具）或极简版（仅 ARTEX）
   --no-tools                 等同于 --lite
   --http-port <端口>         Web/API 端口（默认 8787）
@@ -51,7 +51,7 @@ ARTEX_HTTP_PORT、ARTEX_PROXY_PORT、ARTEX_DB_PORT、ARTEX_BIND、ARTEX_NO_START
 ARTEX_NO_AUTOSTART、ARTEX_FOREGROUND、ARTEX_DOWNLOAD_BASE。
 
 示例：
-  curl -fsSL https://raw.githubusercontent.com/huocai250/ARTEX-Pro/main/get.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/baarai/GO-PRO/main/get.sh | bash
   ARTEX_BUNDLE=lite ARTEX_PG_DSN='postgres://artex:pass@127.0.0.1:5432/artex?sslmode=disable' bash get.sh
 EOF
 }
@@ -96,7 +96,7 @@ if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1
   die "版本不符合规则：正式版 X.Y.Z，测试版 X.Y.Z-rc.N"
 fi
 tag="v${VERSION}"
-asset="artex-pro-${VERSION}-${BUNDLE}-${os}-${arch}.tar.gz"
+asset="go-pro-${VERSION}-${BUNDLE}-${os}-${arch}.tar.gz"
 download_base="${ARTEX_DOWNLOAD_BASE:-https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}}"
 download_base="${download_base%/}"
 
@@ -122,7 +122,7 @@ cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
 trap 'die "安装中断（第 ${LINENO} 行）"' ERR
 
-info "下载 ARTEX-Pro ${VERSION} ${BUNDLE} 版（${os}/${arch}）"
+info "下载 GO PRO ${VERSION} ${BUNDLE} 版（${os}/${arch}）"
 curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 --max-time 1800 -o "$tmp/$asset" "$download_base/$asset" \
   || die "下载失败：$download_base/$asset"
 curl -fsSL --retry 4 --connect-timeout 20 -o "$tmp/SHA256SUMS" "$download_base/SHA256SUMS" \
@@ -162,8 +162,8 @@ stop_old_process() {
     fi
     rm -f "$pid_file"
   fi
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet artex-pro.service 2>/dev/null; then
-    systemctl --user stop artex-pro.service >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet go-pro.service 2>/dev/null; then
+    systemctl --user stop go-pro.service >/dev/null 2>&1 || true
   fi
 }
 stop_old_process
@@ -288,18 +288,18 @@ if [ "$NO_START" = "1" ]; then
   exit 0
 fi
 if [ "$FOREGROUND" = "1" ]; then
-  info "前台启动 ARTEX-Pro（Ctrl-C 停止）"
+  info "前台启动 GO PRO（Ctrl-C 停止）"
   exec "$run_script"
 fi
 
 linux_service_started=0
 if [ "$os" = "linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-  unit_path="$unit_dir/artex-pro.service"
+  unit_path="$unit_dir/go-pro.service"
   mkdir -p "$unit_dir"
   cat > "$unit_path" <<UNIT
 [Unit]
-Description=ARTEX-Pro ${VERSION}
+Description=GO PRO ${VERSION}
 After=network-online.target
 Wants=network-online.target
 
@@ -315,10 +315,10 @@ WantedBy=default.target
 UNIT
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   if [ "$NO_AUTOSTART" = "0" ]; then
-    systemctl --user enable artex-pro.service >/dev/null 2>&1 || warn "未启用 systemd 开机自启"
+    systemctl --user enable go-pro.service >/dev/null 2>&1 || warn "未启用 systemd 开机自启"
     command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$USER" >/dev/null 2>&1 || true
   fi
-  if systemctl --user restart artex-pro.service >/dev/null 2>&1; then
+  if systemctl --user restart go-pro.service >/dev/null 2>&1; then
     linux_service_started=1
     ok "已通过 systemd 用户服务启动并配置自启动"
   fi
@@ -327,13 +327,13 @@ fi
 mac_plist_loaded=0
 if [ "$os" = "darwin" ] && [ "$linux_service_started" = "0" ] && command -v launchctl >/dev/null 2>&1; then
   plist_dir="$HOME/Library/LaunchAgents"
-  plist="$plist_dir/com.artexpro.agent.plist"
+  plist="$plist_dir/com.gopro.agent.plist"
   mkdir -p "$plist_dir"
   cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.artexpro.agent</string>
+  <key>Label</key><string>com.gopro.agent</string>
   <key>ProgramArguments</key><array><string>${run_script}</string></array>
   <key>WorkingDirectory</key><string>${app}</string>
   <key>RunAtLoad</key><true/>
@@ -353,16 +353,16 @@ PLIST
 fi
 
 if [ "$linux_service_started" = "0" ] && [ "$mac_plist_loaded" = "0" ]; then
-  info "后台启动 ARTEX-Pro"
+  info "后台启动 GO PRO"
   nohup "$run_script" >>"$log_path" 2>&1 </dev/null &
   echo "$!" > "$pid_file"
   if [ "$os" = "linux" ] && [ "$NO_AUTOSTART" = "0" ]; then
     autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
     mkdir -p "$autostart_dir"
-    cat > "$autostart_dir/artex-pro.desktop" <<DESKTOP
+    cat > "$autostart_dir/go-pro.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=ARTEX-Pro
+Name=GO PRO
 Exec=${run_script}
 X-GNOME-Autostart-enabled=true
 Terminal=false
@@ -379,10 +379,10 @@ if [ "$ready" -ne 1 ]; then
   warn "健康检查失败；ARTEX 日志："
   tail -n 50 "$log_path" >&2 2>/dev/null || true
   if [ -f "$pg_log" ]; then warn "PostgreSQL 日志："; tail -n 30 "$pg_log" >&2 || true; fi
-  die "ARTEX-Pro 未能在预期时间内启动"
+  die "GO PRO 未能在预期时间内启动"
 fi
 
-ok "ARTEX-Pro ${VERSION} ${BUNDLE} 版已启动"
+ok "GO PRO ${VERSION} ${BUNDLE} 版已启动"
 printf '  初始化管理员：http://127.0.0.1:%s/setup\n' "$HTTP_PORT"
 printf '  访问地址：    http://127.0.0.1:%s\n' "$HTTP_PORT"
 printf '  安装目录：    %s\n' "$INSTALL_HOME"

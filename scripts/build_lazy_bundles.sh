@@ -403,7 +403,7 @@ SH
     [ -f "$pg_ctl_bin" ] || die "PostgreSQL 解压后缺少 pg_ctl：$target"
 
     cat > "$root/tools/VERSIONS.txt" <<MANIFEST
-ARTEX-Pro ${VERSION}
+GO PRO ${VERSION}
 ZAP ${ZAP_VERSION} + JRE 17 (Adoptium) + MCP ${ZAP_MCP_VERSION}
 ffuf ${FFUF_VERSION}
 nuclei ${NUCLEI_VERSION} + nuclei-templates ${NUCLEI_TEMPLATES_VERSION}
@@ -414,11 +414,11 @@ MANIFEST
 
     # ---------- 完整版归档 ----------
     if [ "$os" = "windows" ]; then
-        full="$OUT_DIR/artex-pro-${VERSION}-full-windows-${arch}.zip"
+        full="$OUT_DIR/go-pro-${VERSION}-full-windows-${arch}.zip"
         rm -f "$full"
         (cd "$work" && zip -q -r -1 "$full" artex)
     else
-        full="$OUT_DIR/artex-pro-${VERSION}-full-${os}-${arch}.tar.gz"
+        full="$OUT_DIR/go-pro-${VERSION}-full-${os}-${arch}.tar.gz"
         rm -f "$full"
         tar -czf "$full" -C "$work" artex
     fi
@@ -431,17 +431,17 @@ MANIFEST
     cp "$ROOT/VERSION" "$lite_work/artex/VERSION"
     if [ "$os" = "windows" ]; then cp "$ROOT/start.bat" "$lite_work/artex/start.bat"; normalize_bat "$lite_work/artex/start.bat"; else cp "$ROOT/start.sh" "$lite_work/artex/start.sh"; chmod +x "$lite_work/artex/start.sh"; fi
     if [ "$os" = "windows" ]; then
-        lite="$OUT_DIR/artex-pro-${VERSION}-lite-windows-${arch}.zip"
+        lite="$OUT_DIR/go-pro-${VERSION}-lite-windows-${arch}.zip"
         rm -f "$lite"; (cd "$lite_work" && zip -q -r -1 "$lite" artex)
     else
-        lite="$OUT_DIR/artex-pro-${VERSION}-lite-${os}-${arch}.tar.gz"
+        lite="$OUT_DIR/go-pro-${VERSION}-lite-${os}-${arch}.tar.gz"
         rm -f "$lite"; tar -czf "$lite" -C "$lite_work" artex
     fi
     ok "极简版：$(basename "$lite")"
 done
 
 info "生成安装包校验清单"
-(cd "$OUT_DIR" && find . -maxdepth 1 -type f \( -name "artex-pro-${VERSION}-*.tar.gz" -o -name "artex-pro-${VERSION}-*.zip" \) -printf '%f\n' | sort | xargs -r sha256sum > "SHA256SUMS-lazy")
+(cd "$OUT_DIR" && find . -maxdepth 1 -type f \( -name "go-pro-${VERSION}-*.tar.gz" -o -name "go-pro-${VERSION}-*.zip" \) -printf '%f\n' | sort | xargs -r sha256sum > "SHA256SUMS-lazy")
 cp "$OUT_DIR/SHA256SUMS-lazy" "$OUT_DIR/SHA256SUMS"
 rm -f "$OUT_DIR/SHA256SUMS-lazy"
 ok "全部懒人包已生成：$OUT_DIR"

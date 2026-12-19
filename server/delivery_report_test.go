@@ -246,7 +246,7 @@ func TestDeliveryTrafficEvidenceMarksMissingAndBinaryMaterial(t *testing.T) {
 		t.Fatal("renderer invented a response protocol version")
 	}
 	missing, err := renderDeliveryTrafficEvidence(nil, nil)
-	if err != nil || !strings.Contains(missing, "未绑定 ARTEX HTTP 流量") || strings.Contains(missing, "\n## ") {
+	if err != nil || !strings.Contains(missing, "未绑定 GO PRO HTTP 流量") || strings.Contains(missing, "\n## ") {
 		t.Fatalf("missing traffic was not reported inside the existing section: %q, %v", missing, err)
 	}
 }

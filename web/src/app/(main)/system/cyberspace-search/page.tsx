@@ -43,7 +43,7 @@ const reasons: Record<string, string> = {
   invalid_response: "供应商回包格式不符合预期",
   network_error: "无法连接供应商",
   probe_error: "连接测试无法启动",
-  probe_unavailable: "ARTEX 暂无此引擎的验证方式",
+  probe_unavailable: "GO PRO 暂无此引擎的验证方式",
   provider_auth_rejected: "供应商拒绝鉴权",
   provider_unavailable: "供应商服务异常",
   quota_rejected: "供应商因账号额度拒绝调用",

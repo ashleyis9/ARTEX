@@ -3,7 +3,7 @@ package agent
 // The order is shared with save validation so generated and accepted reports agree.
 const DeliveryReportSectionOrder = "描述、攻击链路、测试过程、Burp 复现、修复建议"
 
-const DeliveryReportSaveGuidance = "以下结构和写作要求只适用于交付报告字段；详细报告仍保留原有章节和完整台账。交付报告须包含一个漏洞名称标题、一行含完整向量、分数和等级的 CVSS 4.0 评分，并按顺序使用二级标题：" + DeliveryReportSectionOrder + "。仅保留这五个章节；定级理由写入描述，失败尝试和未验证边界写入测试过程，不另设子标题或证据说明。正文以 800 字为参考预算，输出前合并重复内容；复杂案例可超过，不得删掉必要证据或请求包来凑长度。测试时间按记录换算为北京时间，缺失时写“未记录”。HTTP 报告的 Burp 复现章节必须附最小必要请求包，供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已在 Burp 中发送或验证。ARTEX 会附加完整原始请求和响应，不要在正文重复转述。" + DeliveryReportEvidenceGuidance
+const DeliveryReportSaveGuidance = "以下结构和写作要求只适用于交付报告字段；详细报告仍保留原有章节和完整台账。交付报告须包含一个漏洞名称标题、一行含完整向量、分数和等级的 CVSS 4.0 评分，并按顺序使用二级标题：" + DeliveryReportSectionOrder + "。仅保留这五个章节；定级理由写入描述，失败尝试和未验证边界写入测试过程，不另设子标题或证据说明。正文以 800 字为参考预算，输出前合并重复内容；复杂案例可超过，不得删掉必要证据或请求包来凑长度。测试时间按记录换算为北京时间，缺失时写“未记录”。HTTP 报告的 Burp 复现章节必须附最小必要请求包，供渗透测试工程师在授权目标中导入 Burp Repeater 复现或复测；请求包本身不代表已在 Burp 中发送或验证。GO PRO 会附加完整原始请求和响应，不要在正文重复转述。" + DeliveryReportEvidenceGuidance
 
 // Injected for every agent that has permission to save reports, including
 // agents with user-edited prompts. The tool schema and report write flow stay stable.

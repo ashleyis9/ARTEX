@@ -184,7 +184,7 @@ function CandidateRow({ item }: { item: CyberspaceTaskCandidate }) {
         </summary>
         <div className="space-y-3 break-words border-t p-3 text-sm">
           <div className="text-muted-foreground text-xs">
-            <p>ARTEX 最近获取时间 {displayTime(item.collected_at)}</p>
+            <p>GO PRO 最近获取时间 {displayTime(item.collected_at)}</p>
             <p>
               处理状态：{handlingStatuses[item.handling_status] ?? item.handling_status} · 测试状态：
               {testStates[item.test_state] ?? item.test_state}

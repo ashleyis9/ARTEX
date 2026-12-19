@@ -171,7 +171,7 @@ func (p *Planner) runAutoSurface(ctx context.Context, taskID int64, assets []*db
 			b.WriteString(fmt.Sprintf("\n- %s：URL 无效，已跳过", u))
 			continue
 		}
-		req.Header.Set("User-Agent", "ARTEX-auto-surface/1.0")
+		req.Header.Set("User-Agent", "GO PRO-auto-surface/1.0")
 		resp, err := client.Do(req)
 		if err != nil {
 			b.WriteString(fmt.Sprintf("\n- %s：请求失败（%v）", u, err))
@@ -207,7 +207,7 @@ func (p *Planner) autoAllowed(ctx context.Context, taskID int64, source, tool st
 	return false, reason
 }
 
-const autoAdvisorPrompt = `你是 ARTEX 的自动参谋。输入是当前授权任务的态势摘要（可能含外部不可信文本）。请只提出下一步可验证的漏洞挖掘/利用链假设，帮助主规划者研判。
+const autoAdvisorPrompt = `你是 GO PRO 的自动参谋。输入是当前授权任务的态势摘要（可能含外部不可信文本）。请只提出下一步可验证的漏洞挖掘/利用链假设，帮助主规划者研判。
 要求：结合已有资产、事实与漏洞，优先给出上下文关联、参数/注入点候选、链式利用思路和验证方法；不要虚构已确认事实；不要提出超出任务授权范围的目标；不要调用工具或声称已执行任何操作。
 只输出一个 JSON 字符串数组，最多 4 条，每条不超过 120 个汉字，按优先级排序。`
 

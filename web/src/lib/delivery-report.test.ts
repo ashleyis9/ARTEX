@@ -294,7 +294,7 @@ test("new nested sections keep impact and mark missing scores as pending", () =>
       "<!-- artex:bound-traffic-evidence -->",
       "### 平台 HTTP 流量证据",
       "",
-      "该漏洞未绑定 ARTEX HTTP 流量。",
+      "该漏洞未绑定 GO PRO HTTP 流量。",
     ].join("\n"),
     { cvssVector: "not-a-vector" },
   );
@@ -383,7 +383,7 @@ test("distinguishes a legacy HTTP example from captured test records", () => {
   assert.match(formatDeveloperDeliveryReport(content), /核对实际执行情况/);
   assert.match(formatDeveloperDeliveryReport(appendix), /核对实际执行情况/);
   assert.match(
-    formatDeveloperDeliveryReport(`${appendix}### 平台 HTTP 流量证据\n\n该漏洞未绑定 ARTEX HTTP 流量。`),
+    formatDeveloperDeliveryReport(`${appendix}### 平台 HTTP 流量证据\n\n该漏洞未绑定 GO PRO HTTP 流量。`),
     /核对实际执行情况/,
   );
   assert.match(

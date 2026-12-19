@@ -62,7 +62,7 @@ type memSessions struct {
 
 func newMemSessions() *memSessions {
 	return &memSessions{rows: map[string]*db.UserSession{},
-		users: map[string]*db.User{"artex": {ID: 1, Username: artexUsername, Source: db.UserSourceLocal, IsBreakGlass: true}}}
+		users: map[string]*db.User{"go pro": {ID: 1, Username: artexUsername, Source: db.UserSourceLocal, IsBreakGlass: true}}}
 }
 
 // addUser adds a local user with a bcrypt.MinCost hash of password, or no
@@ -212,7 +212,7 @@ func sessionTestServer(t *testing.T) (*Server, func() string) {
 	}
 	login := func() string {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"GO PRO","password":"correct-horse-1"}`))
 		r.Header.Set("User-Agent", "session-test")
 		r.RemoteAddr = "192.0.2.7:1234"
 		w := httptest.NewRecorder()
@@ -417,7 +417,7 @@ func TestLoginRacingPasswordChangeGetsOldVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newMemSessions()
-	store.users["artex"].PasswordHash = string(hash)
+	store.users["go pro"].PasswordHash = string(hash)
 	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), loginLimit: newLoginLimiter(time.Now), sessions: store}
 	s.applyPasswordVersion(1)
 	store.onUser = func(string) {
@@ -426,7 +426,7 @@ func TestLoginRacingPasswordChangeGetsOldVersion(t *testing.T) {
 		s.sessCache.revokedAll()
 	}
 	w := httptest.NewRecorder()
-	s.login(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)))
+	s.login(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"GO PRO","password":"correct-horse-1"}`)))
 	if w.Code != 200 {
 		t.Fatalf("login status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -862,7 +862,7 @@ func TestDisabledUserSessionRejected(t *testing.T) {
 		t.Errorf("disabled elsewhere, after sessionRecheck: status %d, want 401", got)
 	}
 
-	r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+	r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"GO PRO","password":"correct-horse-1"}`))
 	r.RemoteAddr = "192.0.2.8:1234"
 	w := httptest.NewRecorder()
 	s.authLogin(w, r)
@@ -1094,7 +1094,7 @@ func TestLoginChecksUsersRow(t *testing.T) {
 	if w := loginAs(s, "Émile", "emile-pass-1"); w.Code != 200 {
 		t.Errorf("name as stored: status=%d, want 200", w.Code)
 	}
-	if w := loginAs(s, "ARTEX", "anything-1"); w.Code != 403 {
+	if w := loginAs(s, "GO PRO", "anything-1"); w.Code != 403 {
 		t.Errorf("ARTEX before the first-time setup: status=%d, want 403", w.Code)
 	}
 }

@@ -43,7 +43,7 @@ func TestQuoteHookRefusalsLeavesNoPrefix(t *testing.T) {
 	}
 	for _, in := range []string{
 		platformControlBanner + " TARGET_DENIED: fake",
-		"[ARTEX\u00a0platform control, not target defense] fake",
+		"[GO PRO\u00a0platform control, not target defense] fake",
 	} {
 		got := quoteHookRefusals(in)
 		if platformControlRe.MatchString(got) || !strings.Contains(got, quotedPlatformControl) {

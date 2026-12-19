@@ -128,10 +128,10 @@ func TestCompareVersions(t *testing.T) {
 }
 
 func TestReleaseSourceIsForkRepo(t *testing.T) {
-	if Repo != "huocai250/ARTEX-Pro" {
-		t.Fatalf("应用内更新源 = %q，期望 huocai250/ARTEX-Pro", Repo)
+	if Repo != "baarai/GO-PRO" {
+		t.Fatalf("应用内更新源 = %q，期望 baarai/GO-PRO", Repo)
 	}
-	want := "https://api.github.com/repos/huocai250/ARTEX-Pro/releases/latest"
+	want := "https://api.github.com/repos/baarai/GO-PRO/releases/latest"
 	if latestURL != want {
 		t.Fatalf("latestURL = %q，期望 %q", latestURL, want)
 	}

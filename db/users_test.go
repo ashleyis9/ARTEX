@@ -39,15 +39,15 @@ func rerunUsersMigration(t *testing.T, d *DB, dsn string) *DB {
 
 func mustBreakGlass(t *testing.T, d *DB) *User {
 	t.Helper()
-	u, err := d.GetUserByUsername("ARTEX")
+	u, err := d.GetUserByUsername("GO PRO")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if u == nil {
-		t.Fatal("ARTEX user missing after migration")
+		t.Fatal("GO PRO user missing after migration")
 	}
 	if !u.IsBreakGlass || u.Source != UserSourceLocal || u.DisabledAt != nil {
-		t.Fatalf("ARTEX user = %+v, want an enabled local break-glass account", u)
+		t.Fatalf("GO PRO user = %+v, want an enabled local break-glass account", u)
 	}
 	return u
 }
@@ -97,7 +97,7 @@ func TestUsersMigrationUpgradeKeepsPasswordInSetting(t *testing.T) {
 	}
 
 	// The seed is not re-applied over an existing row.
-	if _, err := d.Exec(`UPDATE users SET username='artex', password_hash='kept'`); err != nil {
+	if _, err := d.Exec(`UPDATE users SET username='go pro', password_hash='kept'`); err != nil {
 		t.Fatal(err)
 	}
 	d = rerunUsersMigration(t, d, dsn)
@@ -105,7 +105,7 @@ func TestUsersMigrationUpgradeKeepsPasswordInSetting(t *testing.T) {
 		t.Fatalf("users after rerun = %d, want 1", n)
 	}
 	u := mustBreakGlass(t, d)
-	if u.Username != "artex" || u.PasswordHash != "kept" {
+	if u.Username != "go pro" || u.PasswordHash != "kept" {
 		t.Fatalf("rerun changed the existing user: %+v", u)
 	}
 }

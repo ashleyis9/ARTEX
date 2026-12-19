@@ -1,5 +1,5 @@
 @echo off
-rem ARTEX guard launcher (Windows).
+rem GO PRO guard launcher (Windows).
 rem
 rem Usage:
 rem   start.bat                   run in foreground (Ctrl-C stops)
