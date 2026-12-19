@@ -63,23 +63,9 @@ export default function SetupPage() {
 
   return (
     <div className="flex h-dvh">
-      {/* Left panel: animated galaxy backdrop with the GO PRO emblem. */}
-      <div className="relative hidden flex-col items-center justify-center overflow-hidden bg-[#05071a] p-12 text-center text-white lg:flex lg:w-1/3">
-        <GalaxyBackdrop dim={0.15} />
-        <div className="relative flex items-center justify-center">
-          <div className="absolute size-80 rounded-full border border-white/10" />
-          <div className="absolute size-60 rounded-full border border-white/15" />
-          <div className="absolute size-40 rounded-full border border-white/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <picture className="contents">
-            <source srcSet="/logo.webp" type="image/webp" />
-            <img src="/logo.png" alt="GO PRO" width={200} height={200} className="relative drop-shadow-[0_0_28px_rgba(130,160,255,0.55)]" />
-          </picture>
-        </div>
-        <div className="relative mt-8 space-y-1">
-          <p className="text-2xl font-semibold tracking-[0.2em]">GO PRO</p>
-          <p className="text-xs tracking-[0.3em] text-white/60">AUTONOMOUS SECURITY TESTING</p>
-        </div>
+      {/* Left panel: pure animated galaxy backdrop. */}
+      <div className="relative hidden overflow-hidden bg-[#05071a] lg:flex lg:w-1/3">
+        <GalaxyBackdrop dim={0.05} />
       </div>
 
       {/* Right panel */}

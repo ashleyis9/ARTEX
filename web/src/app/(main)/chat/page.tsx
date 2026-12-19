@@ -164,6 +164,7 @@ function Composer({
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
+  const [dragOver, setDragOver] = React.useState(false);
   // The send key binding comes from system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -171,8 +172,47 @@ function Composer({
     e.preventDefault();
     onSend();
   }
+  // Paste support: clipboard images/files are uploaded as attachments; plain text
+  // pastes still go through the textarea as usual.
+  function onPaste(e: React.ClipboardEvent) {
+    if (!onPickFiles || disabled || uploading) return;
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    onPickFiles(files);
+  }
+  // Drag-and-drop support: drop file(s) anywhere on the composer to attach them.
+  function onDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+    if (!onPickFiles || disabled || uploading) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) onPickFiles(files);
+  }
+  function onDragOver(e: React.DragEvent) {
+    if (!onPickFiles || disabled || uploading) return;
+    if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDragOver(true);
+    }
+  }
+  function onDragLeave(e: React.DragEvent) {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setDragOver(false);
+  }
   return (
-    <div className="border-t p-3">
+    <div
+      className={cn("relative border-t p-3 transition-colors", dragOver && "bg-primary/5 ring-2 ring-primary/40 ring-inset")}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[inherit] bg-background/75 text-primary text-xs font-medium">
+          松开以添加文件
+        </div>
+      )}
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -234,6 +274,7 @@ function Composer({
           disabled={disabled && !(running && allowBtw)}
           onValueChange={onChange}
           onKeyDown={onKeyDown}
+          onPaste={onPaste}
         />
         {running && allowBtw && isBtwCommand(value) && (
           <Button size="icon" onClick={onSend} aria-label={t("Send side question")} title={t("Send side question")}>

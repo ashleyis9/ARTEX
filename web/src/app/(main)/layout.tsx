@@ -4,7 +4,6 @@ import type { ReactNode } from "react";
 import * as React from "react";
 
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
-import { GalaxyBackdrop } from "@/components/galaxy-backdrop";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
@@ -62,8 +61,6 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
 
   return (
     <SidebarProvider
-      data-gopro-galaxy=""
-      className="relative isolate overflow-hidden bg-[#05071a] text-white [&_[data-slot=sidebar-inner]]:bg-transparent [&_[data-slot=sidebar-gap]]:bg-transparent [&_[data-sidebar=sidebar]]:bg-transparent [&_[data-sidebar=trigger]]:text-white [&_[data-sidebar=trigger]:hover]:bg-white/10"
       defaultOpen={defaultOpen}
       style={
         {
@@ -71,10 +68,7 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
         } as React.CSSProperties
       }
     >
-      <div className="pointer-events-none fixed inset-0 z-0">
-        <GalaxyBackdrop stars dim={0.3} />
-      </div>
-      <AppSidebar variant={variant} collapsible={collapsible} className="border-white/10 [&_*]:text-white" />
+      <AppSidebar variant={variant} collapsible={collapsible} />
       <SidebarInset
         className={cn(
           "[html[data-content-layout=centered]_&>*]:mx-auto",
@@ -82,7 +76,7 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
           "[html[data-content-layout=centered]_&>*]:max-w-screen-2xl",
           "peer-data-[variant=inset]:border",
           "[--dashboard-header-height:--spacing(12)]",
-          "relative z-10 min-w-0 overflow-x-hidden bg-transparent text-foreground",
+          "min-w-0 overflow-x-hidden",
         )}
       >
         <MainContent>{children}</MainContent>

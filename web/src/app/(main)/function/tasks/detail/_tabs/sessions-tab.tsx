@@ -519,7 +519,7 @@ export function SessionsTab({
   const activeId = focusSession?.id ?? selectedSessionId;
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
-  async function pickFiles(files: FileList | null) {
+  async function pickFiles(files: FileList | File[] | null) {
     if (!files || files.length === 0) return;
     dispatch({ type: "request/started", key: "upload" });
     try {
@@ -531,6 +531,34 @@ export function SessionsTab({
       dispatch({ type: "request/finished", key: "upload" });
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
+  }
+
+  const [consoleDragActive, setConsoleDragActive] = React.useState(false);
+  function consolePaste(e: React.ClipboardEvent) {
+    if (mainBusy || uploading) return;
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void pickFiles(files);
+  }
+  function consoleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setConsoleDragActive(false);
+    if (mainBusy || uploading) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) void pickFiles(files);
+  }
+  function consoleDragOver(e: React.DragEvent) {
+    if (mainBusy || uploading) return;
+    if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setConsoleDragActive(true);
+    }
+  }
+  function consoleDragLeave(e: React.DragEvent) {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setConsoleDragActive(false);
   }
 
   // Start a fresh main-agent session: only the segment counter advances — the task's
@@ -1801,7 +1829,20 @@ export function SessionsTab({
               <ScrollToBottomButton visible={showScrollToBottom} onClick={scrollToBottom} />
             </div>
             {isMain ? (
-              <div className="border-t p-3">
+              <div
+                className={cn(
+                  "relative border-t p-3 transition-colors",
+                  consoleDragActive && "bg-primary/5 ring-2 ring-primary/40 ring-inset",
+                )}
+                onDragOver={consoleDragOver}
+                onDragLeave={consoleDragLeave}
+                onDrop={consoleDrop}
+              >
+                {consoleDragActive && (
+                  <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[inherit] bg-background/75 font-medium text-primary text-xs">
+                    松开以添加文件
+                  </div>
+                )}
                 {attachments.length > 0 && (
                   <div className="mb-2 flex flex-wrap gap-1.5">
                     {attachments.map((a) => (
@@ -1836,6 +1877,7 @@ export function SessionsTab({
                   <MentionTextarea
                     inputGroup
                     rows={1}
+                    onPaste={consolePaste}
                     aria-label={t("Message the main agent")}
                     placeholder={
                       mainBusy
