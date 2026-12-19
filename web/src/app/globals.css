@@ -293,3 +293,52 @@ html {
 :root:not(.dark) .react-flow {
   color-scheme: light;
 }
+
+/* ---------------------------------------------------------------------------
+ * GO PRO galaxy backdrop: slow drift of the nebula plate, soft aurora bloom
+ * and an optional twinkling star canvas (see components/galaxy-backdrop.tsx).
+ * ------------------------------------------------------------------------- */
+@keyframes galaxy-drift {
+  0% {
+    transform: translate3d(-1.5%, -1%, 0) scale(1.04);
+  }
+  50% {
+    transform: translate3d(1.5%, 1%, 0) scale(1.08);
+  }
+  100% {
+    transform: translate3d(-1.5%, -1%, 0) scale(1.04);
+  }
+}
+
+@keyframes galaxy-aurora {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: rotate(0deg) scale(1.05);
+  }
+  50% {
+    opacity: 0.6;
+    transform: rotate(6deg) scale(1.12);
+  }
+}
+
+.galaxy-drift {
+  animation: galaxy-drift 38s ease-in-out infinite;
+  will-change: transform;
+}
+
+.galaxy-aurora {
+  background:
+    radial-gradient(ellipse 55% 45% at 28% 38%, rgba(140, 70, 255, 0.28), transparent 70%),
+    radial-gradient(ellipse 50% 42% at 72% 46%, rgba(60, 120, 255, 0.24), transparent 70%),
+    radial-gradient(ellipse 40% 35% at 50% 72%, rgba(230, 80, 180, 0.16), transparent 70%);
+  animation: galaxy-aurora 22s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .galaxy-drift,
+  .galaxy-aurora {
+    animation: none;
+  }
+}
