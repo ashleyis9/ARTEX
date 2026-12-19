@@ -1011,6 +1011,11 @@ func (s *Server) apiRoutes() *apiMux {
 	// Pro-line: report evaluation endpoints (opt-in via ARTEX_REPORT_EVAL_ENABLED).
 	s.handle(mux, "GET /api/report-eval", perm.Authenticated, s.reportEvalInfo)
 	s.handle(mux, "POST /api/report-eval/{case_id}", perm.Authenticated, s.runReportEvalCase)
+	// Pro-line: in-app self-update (server/update.go): check, apply, rollback, SSE progress.
+	s.handle(mux, "GET /api/update/check", perm.Authenticated, s.updateCheck)
+	s.handle(mux, "POST /api/update/apply", perm.Authenticated, s.updateApply)
+	s.handle(mux, "POST /api/update/rollback", perm.Authenticated, s.updateRollback)
+	s.handle(mux, "GET /api/update/stream", perm.Authenticated, s.updateStream)
 
 	// workspace file manager (over workDir)
 	s.handle(mux, "GET /api/workspace/list", perm.Authenticated, s.wsList)

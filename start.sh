@@ -1,80 +1,183 @@
 #!/bin/sh
-# ARTEX supervisor start script (Linux / macOS / Docker ENTRYPOINT)
+# ARTEX 守护启动脚本（Linux / macOS / Docker ENTRYPOINT）
 #
-# Usage:
-#   ./start.sh                       run in the foreground (Ctrl-C to stop)
-#   nohup ./start.sh >artex.log 2>&1 &   run persistently in the background
-#   ./start.sh -addr :9000           extra arguments are passed through to artex as-is
+# 用法：
+#   ./start.sh                       前台运行（Ctrl-C 停止）
+#   nohup ./start.sh >artex.log 2>&1 &   后台常驻
+#   ./start.sh -addr :9000           额外参数原样透传给 artex
 #
-# It does exactly one thing: run artex and, once the process exits, decide by exit code whether to relaunch it.
+# 它只做一件事：把 artex 跑起来，进程退出后按退出码决定要不要再拉起。
 #
-#   0      user stopped normally  -> exit the loop
-#   other  crash               -> rerun after backoff (1→2→4... up to 60 seconds)
+#   0      用户正常停止        → 退出循环
+#   75     程序请求重启        → 立刻重跑（页面点了"一键更新"或"回滚"）
+#   其他   崩溃                → 退避后重跑（1→2→4…最多 60 秒）
+#
+# 刻意不在这里做下载、SHA256 校验或换装：那些逻辑在 sh 和 bat 上要写两套，
+# 而它们恰恰是最不能出错的一环——一旦换上跑不起来的二进制，本脚本会忠实地
+# 反复拉起它，用户只能上机器手工救。所以校验/换装全部留在 Go 里（selfupdate 包），
+# 由 artex 自己在启动时完成，脚本保持傻瓜化。
 set -u
 
-cd "$(dirname "$0")" || exit 1
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P) || exit 1
+cd "$SCRIPT_DIR" || exit 1
+
+# Portable native bundles keep every optional tool under app/tools. Docker
+# images do not have these directories, so the checks are no-ops there.
+for tool_dir in zap sqlmap ffuf nuclei postgres/bin python python/bin jre/bin; do
+	if [ -d "$SCRIPT_DIR/tools/$tool_dir" ]; then
+		PATH="$SCRIPT_DIR/tools/$tool_dir:$PATH"
+	fi
+done
+export PATH
+if [ -d "$SCRIPT_DIR/tools/jre" ]; then
+	JAVA_HOME="$SCRIPT_DIR/tools/jre"
+	export JAVA_HOME
+fi
+
+# Native all-in-one installs use a user-owned PostgreSQL cluster in the sibling
+# data directory. External DSN and Docker installs skip this branch.
+if [ -z "${ARTEX_PG_DSN:-}" ] && [ -f "$SCRIPT_DIR/tools/postgres/bin/pg_ctl" ] && [ -f "$SCRIPT_DIR/../data/pgdata/PG_VERSION" ] && [ -f "$SCRIPT_DIR/../config.json" ]; then
+	PG_ROOT="$SCRIPT_DIR/tools/postgres"
+	PG_DATA="$SCRIPT_DIR/../data/pgdata"
+	LD_LIBRARY_PATH="$PG_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+	DYLD_LIBRARY_PATH="$PG_ROOT/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+	export LD_LIBRARY_PATH DYLD_LIBRARY_PATH
+	if ! "$PG_ROOT/bin/pg_ctl" -D "$PG_DATA" status >/dev/null 2>&1; then
+		"$PG_ROOT/bin/pg_ctl" -D "$PG_DATA" -l "$SCRIPT_DIR/../postgres.log" -o "-h 127.0.0.1 -p ${ARTEX_DB_PORT:-15432}" -w -t 60 start >/dev/null || echo "[artex] 警告：内置 PostgreSQL 启动失败，请查看 ../postgres.log" >&2
+	fi
+fi
 
 BIN=./artex
-[ -x "$BIN" ] || { echo "[artex] executable $BIN not found" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "[artex] 找不到可执行文件 $BIN" >&2; exit 1; }
 
+RESTART_CODE=75
 MAX_DELAY=60
+REAP_GRACE_SECONDS=2
 
 child=0
+child_group=0
+child_group_file=
 stopping=0
 
-# Forward stop signals to artex itself.
-#
-# Under Docker this is required: docker stop sends SIGTERM only to PID 1 (this script),
-# never to the child. Without forwarding, artex never sees the signal and cannot shut down gracefully; after 10 seconds it gets
-# hard-killed by SIGKILL and any running task is cut off mid-flight.
-forward() {
-	stopping=1
-	if [ "$child" -ne 0 ]; then
+# resolve_child_group reads the PID written by the process that actually became
+# the session leader. Some setsid implementations fork before exec, so $! can
+# name a short-lived launcher rather than the group that owns the sidecars.
+resolve_child_group() {
+	[ "$child_group" -ne 0 ] && return
+	if [ -n "$child_group_file" ] && [ -r "$child_group_file" ]; then
+		group=$(cat "$child_group_file" 2>/dev/null || true)
+		case "$group" in
+			''|*[!0-9]*) ;;
+			*) child_group=$group ;;
+		esac
+	fi
+	[ "$child_group" -ne 0 ] || child_group=$child
+}
+
+clear_child_group_file() {
+	if [ -n "$child_group_file" ]; then
+		rm -f "$child_group_file"
+	fi
+	child_group_file=
+}
+
+# Run each application boot in its own session. A Go runtime fault bypasses
+# defers, so the shell has to reap sidecars such as ZAP before it restarts the
+# backend; otherwise a stale listener poisons the next boot.
+start_child() {
+	child=0
+	child_group=0
+	clear_child_group_file
+	if command -v setsid >/dev/null 2>&1 && setsid --help 2>&1 | grep -q -- '--wait' && child_group_file=$(mktemp "${TMPDIR:-/tmp}/artex-session.XXXXXX"); then
+		# --wait keeps $! tied to the actual backend even when setsid must fork to
+		# create a new session. Without it, the supervisor could restart while the
+		# real session and its sidecars were still alive.
+		setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' sh "$child_group_file" "$BIN" "$@" &
+		child=$!
+		return
+	fi
+
+	clear_child_group_file
+	echo "[artex] setsid --wait 或临时会话文件不可用，无法在异常退出后回收所有子进程" >&2
+	"$BIN" "$@" &
+	child=$!
+}
+
+stop_child_group() {
+	resolve_child_group
+	if [ "$child_group" -ne 0 ]; then
+		kill -TERM -"$child_group" 2>/dev/null || true
+	elif [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
 	fi
+}
+
+# A backend crash can leave a child that ignores SIGTERM long enough to poison
+# the next boot's listeners. Give normal shutdown a bounded grace period, then
+# force the old session down before the supervisor starts another backend.
+reap_child_group() {
+	resolve_child_group
+	[ "$child_group" -ne 0 ] || return
+	stop_child_group
+	waited=0
+	while kill -0 -"$child_group" 2>/dev/null; do
+		[ "$waited" -ge "$REAP_GRACE_SECONDS" ] && break
+		sleep 1
+		waited=$((waited + 1))
+	done
+	if kill -0 -"$child_group" 2>/dev/null; then
+		kill -KILL -"$child_group" 2>/dev/null || true
+	fi
+}
+
+# 转发停止信号给 artex 本体。
+#
+# Docker 下这是必需的：docker stop 只把 SIGTERM 发给 PID 1（也就是本脚本），
+# 不会发给子进程。不转发的话 artex 收不到信号、做不了优雅关闭，10 秒后被 SIGKILL
+# 硬杀，正在跑的任务直接断在半路。
+forward() {
+	stopping=1
+	stop_child_group
 }
 trap forward INT TERM
 
 delay=1
 while :; do
-	# A stop that arrived after the last check (e.g. during the backoff below) must not start artex again.
-	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] stopped"
-		exit 0
-	fi
+	start_child "$@"
 
-	"$BIN" "$@" &
-	child=$!
-
-	# A signal interrupts wait and makes it return >128. At that point the child is still shutting down gracefully;
-	# wait must be called once more to get its real exit code.
+	# 信号会打断 wait 并让它返回 >128。此时子进程其实还在做优雅关闭，
+	# 必须再 wait 一次才能拿到它真正的退出码。
 	wait "$child"
 	code=$?
 	if [ "$code" -gt 128 ]; then
 		wait "$child"
 		code=$?
 	fi
+	# The direct child is gone, but a crash can leave grandchildren reparented to
+	# this script. Reap their dedicated session before starting another boot.
+	reap_child_group
 	child=0
+	child_group=0
+	clear_child_group_file
 
 	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] stopped"
+		echo "[artex] 已停止"
 		exit 0
 	fi
 
 	case "$code" in
 		0)
-			echo "[artex] exited normally"
+			echo "[artex] 正常退出"
 			exit 0
 			;;
+		"$RESTART_CODE")
+			# 更新/回滚已就绪：重跑后 artex 会在启动时完成换装（见 selfupdate.Bootstrap）。
+			echo "[artex] 请求重启（应用新版本）…"
+			delay=1
+			;;
 		*)
-			echo "[artex] abnormal exit (code=$code), restarting in ${delay}s" >&2
-			# Sleep in the background and wait on it: a trap runs only after a foreground command
-			# returns, but it interrupts wait at once, and forward() kills the sleep. A stop during
-			# the backoff (up to 60 seconds, past docker stop's 10-second grace period) then exits now.
-			sleep "$delay" &
-			child=$!
-			wait "$child"
-			child=0
+			echo "[artex] 异常退出 (code=$code)，${delay}s 后重启" >&2
+			sleep "$delay"
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY
 			;;

@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/internal/vedascatalog"
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
 	"github.com/Autumn-27/artex/telemetry"
 )
@@ -111,6 +112,10 @@ func flagWasSet(name string) bool {
 }
 
 func run() int {
+	// Pro-line: put a bundled tools/ (zap, sqlmap, ffuf, nuclei, postgres, python,
+	// jre) on PATH so a native all-in-one install also works when the binary is
+	// started directly instead of through start.sh/start.bat.
+	configureBundledTools()
 	var (
 		addr    = flag.String("addr", "127.0.0.1:8787", clihelp.T("HTTP listen address", "alamat HTTP untuk mendengarkan"))
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), clihelp.T("runtime data directory: traffic index, task files, transcripts (default: data/ next to the executable)", "direktori data runtime: indeks trafik, berkas tugas, transkrip (default: data/ di samping executable)"))
@@ -195,6 +200,16 @@ func run() int {
 	// capture backend logs into the in-memory sink (still to stderr) so the /logs
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
+
+	// Pro-line self-update bootstrap: swap in a staged binary, or count a post-swap
+	// boot attempt and roll back if the new build keeps dying. Must run before we
+	// open the stores or bind a port — this may end with "exit and let the start
+	// script relaunch me", and there is no point paying for either first.
+	action, upState := selfupdate.Bootstrap()
+	server.SetBootUpdateState(upState)
+	if action == selfupdate.Restart {
+		return selfupdate.ExitRestart
+	}
 
 	// Resolve every effective setting before starting the stores, then emit a
 	// single structured snapshot line. The old code logged the same facts in
@@ -306,6 +321,12 @@ func run() int {
 	}
 	defer mgr.Close()
 
+	// Surviving this long means a freshly swapped-in build actually works, so drop
+	// the upgrade marker and stop counting attempts. Until it fires, every boot
+	// increments the count and a build that keeps dying gets rolled back.
+	settle := time.AfterFunc(selfupdate.SettleDelay, selfupdate.Settle)
+	defer settle.Stop()
+
 	// This log is a startup snapshot. The operator UI reads current posture through
 	// the authenticated API, so later task changes never rely on this old count.
 	postureCheck := server.SecurityPostureCheck{EgressMode: os.Getenv("EGRESS_MODE")}
@@ -359,10 +380,16 @@ func run() int {
 		}
 	}()
 
-	// Wait for a stop signal.
-	<-ctx.Done()
+	// Wait for a stop signal, or for a staged self-update asking us to exit and
+	// let the supervising start script relaunch the new binary (exit ExitRestart).
+	restartForUpdate := false
+	select {
+	case <-ctx.Done():
+	case <-server.RestartRequested():
+		restartForUpdate = true
+	}
 
-	slog.Info("shutting down")
+	slog.Info("shutting down", "restart_for_update", restartForUpdate)
 	// Close the listener before draining. Otherwise a request accepted during
 	// the drain can start a detached run, and mgr.Close runs while that run
 	// is still writing.
@@ -388,6 +415,9 @@ func run() int {
 		slog.Error("[telemetry] flush failed", "err", err)
 	}
 	telemetryCancel()
+	if restartForUpdate {
+		return selfupdate.ExitRestart
+	}
 	if httpErr != nil || drainErr != nil {
 		return 1
 	}
