@@ -124,6 +124,11 @@ func logDegradedBanner(cause error, escaped bool) {
 // SecurityPostureCheck describes the startup snapshot for target approvals and egress enforcement.
 type SecurityPostureCheck struct {
 	EgressMode                   string
+	// SandboxMode is ARTEX_SANDBOX ("required" or "off"). When the sandbox is
+	// required, every task worker runs in its own container behind a per-task
+	// egress proxy that enforces the task allowlist, so the optional outer
+	// egress-guard layer is not required to restrict agent command egress.
+	SandboxMode                  string
 	UngatedActiveTasks           int
 	TargetGateOptedOut           bool
 	TargetGatePostureUnavailable bool
@@ -134,7 +139,8 @@ type SecurityPostureCheck struct {
 func SecurityStartupWarnings(c SecurityPostureCheck) []string {
 	var warnings []string
 	mode := strings.ToLower(strings.TrimSpace(c.EgressMode))
-	if mode != "enforce" {
+	sandboxMode := strings.ToLower(strings.TrimSpace(c.SandboxMode))
+	if mode != "enforce" && sandboxMode != "required" {
 		if mode == "" {
 			mode = "unset/off"
 		}

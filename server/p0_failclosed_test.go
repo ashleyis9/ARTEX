@@ -94,6 +94,14 @@ func TestSecurityStartupWarnings(t *testing.T) {
 	if strings.Contains(out, "arbitrary hosts") {
 		t.Errorf("target-gate warning overstates network access under sandbox egress:\n%s", out)
 	}
+	// Sandbox mode confines every worker command behind the per-task egress
+	// proxy, so the optional egress-guard overlay warning is not noise there.
+	if w := SecurityStartupWarnings(SecurityPostureCheck{EgressMode: "", SandboxMode: "required"}); len(w) != 0 {
+		t.Fatalf("sandbox required should not warn about egress-guard: %v", w)
+	}
+	if w := SecurityStartupWarnings(SecurityPostureCheck{EgressMode: "", SandboxMode: "off"}); len(w) != 1 || !strings.Contains(w[0], "EGRESS ENFORCEMENT IS OFF") {
+		t.Fatalf("sandbox off should still warn about egress-guard: %v", w)
+	}
 	unknown := SecurityStartupWarnings(SecurityPostureCheck{
 		EgressMode:                   "enforce",
 		TargetGatePostureUnavailable: true,

@@ -327,9 +327,17 @@ func run() int {
 	settle := time.AfterFunc(selfupdate.SettleDelay, selfupdate.Settle)
 	defer settle.Stop()
 
+	sandboxCfg, err := sandbox.PanelConfigFromEnv()
+	if err != nil {
+		slog.Error("[sandbox] invalid configuration", "err", err)
+		return 1
+	}
+
 	// This log is a startup snapshot. The operator UI reads current posture through
 	// the authenticated API, so later task changes never rely on this old count.
-	postureCheck := server.SecurityPostureCheck{EgressMode: os.Getenv("EGRESS_MODE")}
+	// In sandbox mode every worker command is confined behind the per-task egress
+	// proxy, so the optional egress-guard overlay is not needed to restrict it.
+	postureCheck := server.SecurityPostureCheck{EgressMode: os.Getenv("EGRESS_MODE"), SandboxMode: sandboxCfg.Mode}
 	postureCtx, cancelPostureRead := context.WithTimeout(ctx, 5*time.Second)
 	posture, postureErr := mgr.PG().GetTargetGatePosture(postureCtx)
 	cancelPostureRead()
@@ -341,11 +349,6 @@ func run() int {
 	}
 	server.LogSecurityStartupWarnings(postureCheck)
 
-	sandboxCfg, err := sandbox.PanelConfigFromEnv()
-	if err != nil {
-		slog.Error("[sandbox] invalid configuration", "err", err)
-		return 1
-	}
 	var sandboxClient server.SandboxClient
 	if sandboxCfg.Mode == sandbox.ModeRequired {
 		sandboxClient = sandbox.NewClient(sandboxCfg.RunnerURL, sandboxCfg.RunnerToken)
