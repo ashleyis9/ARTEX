@@ -10,10 +10,18 @@ import type {
   AssetInterceptRuleInput,
   Company,
   CoverageProfile,
+  CyberspaceSearchProvider,
   LLMProfile,
   TaskCredentialInput,
   TaskMode,
+  TaskRunWindow,
 } from "@/lib/types";
+
+// defaultRunWindow returns the default scheduled run window in the browser's
+// time zone; kept here so the reducer stays independent of the UI component.
+export function defaultRunWindow(): TaskRunWindow {
+  return { start_at: "", pause_at: "", time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
+}
 
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
@@ -65,11 +73,19 @@ export type CreateTaskForm = {
   turbo: boolean;
   /** Test accounts declared at creation (#3); an empty password = the agent registers that account and records it. */
   credentials: TaskCredentialInput[];
+  /** Pro-line: selected network-space search providers (passive discovery). */
+  cyberspaceProviderIDs: string[];
+  /** Pro-line: optional scheduled run window (enable switch). */
+  runWindowEnabled: boolean;
+  runWindow: TaskRunWindow;
 };
 
 export type CreateTaskOptions = {
   profiles: LLMProfile[];
   companies: Company[];
+  cyberspaceProviders?: CyberspaceSearchProvider[];
+  cyberspaceProvidersLoaded?: boolean;
+  cyberspaceProvidersError?: boolean;
 };
 
 /** File upload (method 1): files are staged under drafts/<draftId>/uploads/ before the task is created. */
@@ -99,6 +115,8 @@ export type CreateTaskSheetAction =
   | { type: "credentialRemoved"; index: number }
   | { type: "profilesLoaded"; profiles: LLMProfile[] }
   | { type: "companiesLoaded"; companies: Company[] }
+  | { type: "cyberspaceProvidersLoaded"; providers: CyberspaceSearchProvider[] }
+  | { type: "cyberspaceProvidersFailed" }
   | { type: "filesUploaded"; manifestLines: string[] }
   | { type: "taskCreated" };
 
@@ -122,12 +140,15 @@ export const initialCreateTaskForm: CreateTaskForm = {
   targetGateMode: "auto",
   turbo: true,
   credentials: [],
+  cyberspaceProviderIDs: [],
+  runWindowEnabled: false,
+  runWindow: defaultRunWindow(),
 };
 
 export const initialCreateTaskSheetState: CreateTaskSheetState = {
   open: false,
   form: initialCreateTaskForm,
-  options: { profiles: [], companies: [] },
+  options: { profiles: [], companies: [], cyberspaceProviders: undefined, cyberspaceProvidersLoaded: false },
   upload: { count: 0 },
   requests: createRequests(["upload", "create"]),
 };
@@ -174,6 +195,16 @@ export function createTaskSheetReducer(
       return { ...state, options: { ...state.options, profiles: action.profiles } };
     case "companiesLoaded":
       return { ...state, options: { ...state.options, companies: action.companies } };
+    case "cyberspaceProvidersLoaded":
+      return {
+        ...state,
+        options: { ...state.options, cyberspaceProviders: action.providers, cyberspaceProvidersLoaded: true, cyberspaceProvidersError: false },
+      };
+    case "cyberspaceProvidersFailed":
+      return {
+        ...state,
+        options: { ...state.options, cyberspaceProviders: [], cyberspaceProvidersLoaded: true, cyberspaceProvidersError: true },
+      };
     case "filesUploaded":
       return {
         ...withForm(state, { description: appendUploads(state.form.description, action.manifestLines) }),

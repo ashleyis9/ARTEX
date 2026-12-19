@@ -1732,6 +1732,13 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "installation failed: "+err.Error())
 		return
 	}
+	// Pro-line: default visibility so a newly uploaded skill is usable by the
+	// default runtime agents right away (existing per-agent opt-outs stay).
+	if s.m != nil && s.m.pg != nil {
+		if err := s.m.pg.SeedDefaultSkillVisibility(name); err != nil {
+			slog.Warn("[skills] default visibility failed", "skill", name, "err", err)
+		}
+	}
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
 

@@ -49,6 +49,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskRunWindowFields, TaskRunWindowStatus } from "@/components/task-run-window";
 import { TaskTemplateControls, type TaskTemplateDrafts } from "@/components/task-template-controls";
 import {
   AlertDialog,
@@ -1237,7 +1238,8 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        {task.run_window_status !== "pausing" && <StatusBadge domain="task" value={task.status} dot />}
+        <TaskRunWindowStatus task={task} />
       </TableCell>
       <TableCell className="text-center text-muted-foreground text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -3202,8 +3204,11 @@ function CreateTaskSheet({
     targetGateMode,
     turbo,
     credentials,
+    cyberspaceProviderIDs,
+    runWindowEnabled,
+    runWindow,
   } = form;
-  const { profiles, companies } = state.options;
+  const { profiles, companies, cyberspaceProviders, cyberspaceProvidersLoaded, cyberspaceProvidersError } = state.options;
   const { pending: creating } = state.requests.create;
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
   const { pending: uploading } = state.requests.upload;
@@ -3225,6 +3230,24 @@ function CreateTaskSheet({
       .then((next) => dispatch({ type: "companiesLoaded", companies: next }))
       .catch(() => dispatch({ type: "companiesLoaded", companies: [] }));
   }, []);
+
+  // Pro-line: load cyberspace search providers when the sheet opens so the task
+  // creation form can offer the passive-discovery source picker.
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .cyberspaceSearchProviders()
+      .then((providers) => {
+        if (active) dispatch({ type: "cyberspaceProvidersLoaded", providers });
+      })
+      .catch(() => {
+        if (active) dispatch({ type: "cyberspaceProvidersFailed" });
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3259,6 +3282,13 @@ function CreateTaskSheet({
       toast.error(t("Link up to {count} source tasks", { count: MAX_SOURCE_TASKS }));
       return;
     }
+    if (
+      runWindowEnabled &&
+      (!runWindow.start_at || !runWindow.pause_at || !runWindow.time_zone || runWindow.pause_at <= runWindow.start_at)
+    ) {
+      toast.error("请填写有效时区，并确保自动暂停时间晚于自动启动时间");
+      return;
+    }
     dispatch({ type: "request/started", key: "create" });
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
@@ -3280,6 +3310,9 @@ function CreateTaskSheet({
         coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
         targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
         turbo, // always sent explicitly because the server defaults omitted turbo to true
+        cyberspaceProviderIDs,
+        cyberspaceSearchEnabled: cyberspaceProviderIDs.length > 0,
+        runWindow: runWindowEnabled ? runWindow : undefined,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3486,6 +3519,98 @@ function CreateTaskSheet({
                   "Reorder profiles to choose worker rotation order or failover priority. Saving the chain resets exhausted profiles.",
                 )}
               </FieldDescription>
+            </Field>
+            {/* Pro-line: network-space search providers for passive asset discovery. */}
+            <FieldSet className="gap-3">
+              <FieldLegend variant="label">网络空间搜索引擎</FieldLegend>
+              <FieldDescription>选择需要被动发现的搜索来源；候选资产可直接安排测试。</FieldDescription>
+              {(!cyberspaceProvidersLoaded || cyberspaceProviders === undefined) && (
+                <FieldDescription>
+                  {cyberspaceProvidersError
+                    ? "无法读取搜索引擎选项。提交后，此任务不使用搜索引擎。"
+                    : "正在读取搜索引擎选项…"}
+                </FieldDescription>
+              )}
+              {cyberspaceProvidersLoaded && cyberspaceProviders?.length === 0 && (
+                <FieldDescription>暂无搜索引擎供应商。</FieldDescription>
+              )}
+              {cyberspaceProvidersLoaded && cyberspaceProviders && cyberspaceProviders.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {cyberspaceProviders.map((provider) => (
+                    <label
+                      key={provider.id}
+                      htmlFor={`task-cyberspace-${provider.id}`}
+                      className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm"
+                    >
+                      <Checkbox
+                        id={`task-cyberspace-${provider.id}`}
+                        checked={cyberspaceProviderIDs.includes(provider.id)}
+                        disabled={
+                          (!provider.asset_lookup_supported && !provider.subdomain_discovery_supported) ||
+                          !provider.enabled ||
+                          creating
+                        }
+                        onCheckedChange={(checked) =>
+                          dispatch({
+                            type: "formFieldChanged",
+                            patch: {
+                              cyberspaceProviderIDs:
+                                checked === true
+                                  ? [...cyberspaceProviderIDs, provider.id]
+                                  : cyberspaceProviderIDs.filter((id) => id !== provider.id),
+                            },
+                          })
+                        }
+                      />
+                      <span className="flex flex-wrap items-baseline gap-x-2">
+                        <span>{provider.name}</span>
+                        {!provider.asset_lookup_supported && !provider.subdomain_discovery_supported && (
+                          <span className="text-muted-foreground text-xs">仅连接测试</span>
+                        )}
+                        {provider.discovery_capabilities?.length > 0 && (
+                          <span className="text-muted-foreground text-xs">
+                            自动发现：{provider.discovery_capabilities.join(" / ")}
+                          </span>
+                        )}
+                        {!!provider.manual_fingerprint_capabilities?.length && (
+                          <span className="text-muted-foreground text-xs">
+                            人工核验：{provider.manual_fingerprint_capabilities.join(" / ")}
+                          </span>
+                        )}
+                        {!provider.enabled && (
+                          <span className="text-muted-foreground text-xs">
+                            {provider.configured ? "已停用" : "未配置"}
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </FieldSet>
+            {/* Pro-line: optional scheduled run window (one-shot start/pause). */}
+            <Field>
+              <Label htmlFor="enable-run-window" className="flex items-center gap-2">
+                <Checkbox
+                  id="enable-run-window"
+                  checked={runWindowEnabled}
+                  onCheckedChange={(value) =>
+                    dispatch({ type: "formFieldChanged", patch: { runWindowEnabled: value === true } })
+                  }
+                />
+                设置定时任务
+              </Label>
+              {runWindowEnabled && (
+                <>
+                  <TaskRunWindowFields
+                    value={runWindow}
+                    onChange={(value) => dispatch({ type: "formFieldChanged", patch: { runWindow: value } })}
+                  />
+                  <FieldDescription>
+                    指定年月日自动启动和自动暂停，各执行一次。暂停后任务进入暂停状态，已有漏洞报告会继续补全。
+                  </FieldDescription>
+                </>
+              )}
             </Field>
             <Field>
               <FieldLabel htmlFor="task-credentials">{t("Test accounts (optional)")}</FieldLabel>

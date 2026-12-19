@@ -510,3 +510,28 @@ func sharedBrowserAllowedInSandbox(ctx context.Context, m *db.MCPServer) bool {
 	}
 	return false
 }
+
+// seedInstalledSkillVisibility makes filesystem-installed skills available to the
+// default runtime agents while preserving visibility rows users already changed.
+func seedInstalledSkillVisibility(pg *db.DB, skillDir string) {
+	if pg == nil {
+		return
+	}
+	reg, err := skill.LoadDir(skillDir)
+	if err != nil {
+		log.Printf("[skills] failed to load installed skills, skipping default visibility: %v", err)
+		return
+	}
+	if reg == nil {
+		return
+	}
+	for _, s := range reg.List() {
+		if s.Dir == "" {
+			continue
+		}
+		name := filepath.Base(s.Dir)
+		if err := pg.SeedDefaultSkillVisibility(name); err != nil {
+			log.Printf("[skills] default visibility %s failed: %v", name, err)
+		}
+	}
+}

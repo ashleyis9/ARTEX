@@ -28,6 +28,7 @@ import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
+import { useTaskRunWindowDialog } from "@/components/task-run-window";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -374,6 +375,7 @@ function DraftChat({
   const sending = state.requests.send.pending;
   const uploading = state.requests.upload.pending;
   const prevDefaultAgentKey = React.useRef<string | null>(defaultAgentKey);
+  const windowDialog = useTaskRunWindowDialog();
 
   // Default to the active agent filter (falling back to Auto) on load and
   // whenever the sidebar agent filter changes.
@@ -387,6 +389,7 @@ function DraftChat({
 
   async function send() {
     const msg = input.trim();
+    if (windowDialog.intercept(msg, () => dispatch({ type: "inputChanged", input: "" }))) return;
     if (!msg || !agentKey || sending) return;
     dispatch({ type: "request/started", key: "send" });
     try {
@@ -455,13 +458,21 @@ function DraftChat({
         {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
       </div>
 
+      {windowDialog.dialog}
       <Composer
         value={input}
         onChange={(value) => dispatch({ type: "inputChanged", input: value })}
         onSend={send}
         disabled={sending || uploading || !agentKey}
         placeholder={t("Type a message, @ to reference records, Enter to send")}
-        leftSlot={agentPicker}
+        leftSlot={
+          <>
+            {agentPicker}
+            <Button size="sm" variant="ghost" onClick={windowDialog.open}>
+              运行窗口
+            </Button>
+          </>
+        }
         onPickFiles={pickFiles}
         uploading={uploading}
       />
@@ -512,6 +523,7 @@ function ChatView({
   const turboOn = conv.turbo ?? true;
   const [turboBusy, setTurboBusy] = React.useState(false);
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
+  const windowDialog = useTaskRunWindowDialog();
 
   async function toggleTurbo(next: boolean) {
     if (turboBusy) return;
@@ -735,6 +747,7 @@ function ChatView({
   async function send() {
     const msg = input.trim();
     const atts = attachments;
+    if (windowDialog.intercept(msg, () => dispatch({ type: "composerChanged", patch: { input: "" } }))) return;
     if (side.handleCommand(msg, () => dispatch({ type: "composerChanged", patch: { input: "" } }))) return;
     if ((!msg && atts.length === 0) || sending || running) return;
     dispatch({ type: "messageSendStarted" });
@@ -854,12 +867,18 @@ function ChatView({
         <ScrollToBottomButton visible={showScrollToBottom} onClick={scrollToBottom} />
       </div>
 
+      {windowDialog.dialog}
       <Composer
         value={input}
         onChange={(value) => dispatch({ type: "composerChanged", patch: { input: value } })}
         onSend={send}
         disabled={running || sending}
         allowBtw
+        leftSlot={
+          <Button size="sm" variant="ghost" onClick={windowDialog.open}>
+            运行窗口
+          </Button>
+        }
         placeholder={
           running
             ? t("Agent is replying; type /btw to ask a side question…")

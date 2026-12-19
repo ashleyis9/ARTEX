@@ -431,17 +431,55 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 	return d.SetSetting("asset_intercept_default_rules_v1", "done")
 }
 
+// defaultSkillAgentKeys are the built-in runtime agents that receive newly
+// installed skills by default. Explicit per-agent opt-outs remain stored in the
+// visibility table.
+var defaultSkillAgentKeys = []string{"auto", "pentest", "worker"}
+
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
 // agent keys that should see it by default. The skill FILES themselves live on the
 // filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
-// binding. Skills omitted here (e.g. playwright-cli, scopesentry) ship invisible by
-// default — the user turns them on per-agent when needed. scopesentry additionally
-// declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
-// that MCP is enabled/configured.
+// binding. Skills omitted here ship invisible by default — the user turns them on
+// per-agent when needed. scopesentry additionally declares `mcps: ScopeSentry`, which
+// only takes effect once it's made visible and that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon":       {"pentest", "worker"},
-	"android-surface": {"pentest", "worker"},
-	"android-device":  {"pentest", "worker"},
+	"api-recon":                                    defaultSkillAgentKeys,
+	"android-surface":                              defaultSkillAgentKeys,
+	"android-device":                               defaultSkillAgentKeys,
+	"api-security-testing":                         defaultSkillAgentKeys,
+	"application-security-testing":                 defaultSkillAgentKeys,
+	"authorized-pentest-router":                    defaultSkillAgentKeys,
+	"conducting-internal-network-penetration-test": defaultSkillAgentKeys,
+	"find-security-vulnerabilities-in-code":        defaultSkillAgentKeys,
+	"interpret-cyberspace-observations":            {"auto"},
+	"owasp-top-10-testing":                         defaultSkillAgentKeys,
+	"playwright-cli":                               defaultSkillAgentKeys,
+	"redteam-cyberspace-attack-surface":            {"worker"},
+	"scopesentry":                                  defaultSkillAgentKeys,
+	"web-app-penetration-testing":                  defaultSkillAgentKeys,
+}
+
+// SeedDefaultSkillVisibility adds default visibility for a newly installed skill.
+// Existing rows are preserved so an explicit per-agent opt-out stays in effect.
+func (d *DB) SeedDefaultSkillVisibility(skillName string) error {
+	return d.seedSkillVisibility(skillName, defaultSkillAgentKeys)
+}
+
+func (d *DB) seedSkillVisibility(skillName string, agentKeys []string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, key := range agentKeys {
+		if _, err := tx.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT id, $2, true FROM agents WHERE key=$1
+ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -455,13 +493,8 @@ var builtinSkillVisibility = map[string][]string{
 // skill be seeded again.
 func (d *DB) seedBuiltinSkillVisibility() error {
 	for skillName, agentKeys := range builtinSkillVisibility {
-		for _, key := range agentKeys {
-			if _, err := d.Exec(`
-INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
-SELECT id, $2, true FROM agents WHERE key=$1
-ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
-				return fmt.Errorf("skill %s → agent %s: %w", skillName, key, err)
-			}
+		if err := d.seedSkillVisibility(skillName, agentKeys); err != nil {
+			return fmt.Errorf("skill %s: %w", skillName, err)
 		}
 	}
 	return nil
