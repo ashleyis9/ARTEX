@@ -49,6 +49,7 @@ CLAUDE_DIR = os.path.join(HOME, ".claude")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 UPLOADS_DIR = os.path.join(CLAUDE_DIR, "bridge-uploads")
+IDLE_TIMEOUT = float(os.environ.get("BRIDGE_IDLE_TIMEOUT", "900"))  # 15 min of silence -> kill claude
 
 # ---------------------------------------------------------------- config
 ARGS = None
@@ -296,7 +297,26 @@ def _spawn_claude(sid: str, prompt: str, new_session: bool, cwd: str, model: str
     else:
         cmd += ["--resume", sid]
     st = {"started": time.time(), "proc": None, "text": "", "result": "", "error": "", "done": False,
-          "session_id": sid, "cost": None, "usage": None, "model": "", "tools": [], "turns": 0}
+          "session_id": sid, "cost": None, "usage": None, "model": "", "tools": [], "turns": 0,
+          "last_output": time.time()}
+    # idle watchdog: if claude produces no stdout for IDLE_TIMEOUT seconds, kill it so the UI never hangs
+    def _watchdog():
+        while not st["done"]:
+            time.sleep(5)
+            if st["done"]:
+                return
+            idle = time.time() - st.get("last_output", st["started"])
+            if idle > IDLE_TIMEOUT:
+                proc = st.get("proc")
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                if not st.get("error"):
+                    st["error"] = f"claude produced no output for {int(idle)}s (killed)"
+                return
+    threading.Thread(target=_watchdog, name=f"wd-{sid[:8]}", daemon=True).start()
 
     def run():
         try:
@@ -313,6 +333,7 @@ def _spawn_claude(sid: str, prompt: str, new_session: bool, cwd: str, model: str
             except Exception:
                 pass
             for line in p.stdout:
+                st["last_output"] = time.time()
                 line = line.strip()
                 if not line:
                     continue
@@ -677,6 +698,7 @@ function setBusy(b){ busy=b; const s=$('#send'); if(s){ s.disabled=b; s.textCont
 
 function listen(sid){
   if(es) es.close();
+  livePoll();
   es = new EventSource(q('/api/stream', {sid}).toString());
   es.onmessage = ev => {
     let d; try{ d = JSON.parse(ev.data); }catch(e){ return; }
@@ -693,10 +715,45 @@ function listen(sid){
       setBusy(false);
     }
   };
-  es.onerror = () => { /* let browser retry */ };
+  es.onerror = () => {
+    // EventSource auto-retries; also fall back to polling /status in case SSE is blocked by a proxy
+    setTimeout(async () => {
+      if(!busy) return;
+      try{
+        const st = await api('/api/sessions/' + view.sid + '/status');
+        if(st && !st.running){
+          if(es){ es.close(); es=null; }
+          const txt = (st.result && st.result.trim()) ? st.result : '';
+          if(txt) addAssistantBubble(txt);
+          else if(st.error) addAssistantBubble('⚠ ' + st.error);
+          liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
+          setBusy(false);
+        }
+      }catch(e){}
+    }, 3000);
+  };
 }
 
 let liveEl=null, liveTools=[];
+let livePollT=null;
+function livePoll(){
+  clearInterval(livePollT);
+  livePollT = setInterval(async ()=>{
+    if(!busy) { clearInterval(livePollT); return; }
+    try{
+      const st = await api('/api/sessions/' + view.sid + '/status');
+      if(st && !st.running){
+        clearInterval(livePollT);
+        if(es){ es.close(); es=null; }
+        const txt = (st.result && st.result.trim()) ? st.result : '';
+        if(txt) addAssistantBubble(txt);
+        else if(st.error) addAssistantBubble('⚠ ' + st.error);
+        liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
+        setBusy(false);
+      }
+    }catch(e){}
+  }, 4000);
+}
 function updateLive(){
   const msgs=$('#msgs'); if(!msgs) return;
   if(!liveEl){ liveEl=document.createElement('div'); liveEl.className='msg assistant'; msgs.appendChild(liveEl); }
@@ -716,7 +773,16 @@ async function sendMsg(){
   try{
     await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text, files: files.map(f=>f.path)})});
     listen(view.sid);
-  }catch(e){ setBusy(false); addAssistantBubble('⚠ ' + e.message); }
+  }catch(e){
+    setBusy(false);
+    const msg = (e && e.message) ? e.message : 'send failed';
+    addAssistantBubble('⚠ ' + msg);
+    // a stale busy flag (e.g. a turn ended while SSE was disconnected): resync from the server
+    try{
+      const st = await api('/api/sessions/' + view.sid + '/status');
+      if(st && st.running){ setBusy(true); listen(view.sid); }
+    }catch(_e){}
+  }
 }
 
 let histEs=null;
