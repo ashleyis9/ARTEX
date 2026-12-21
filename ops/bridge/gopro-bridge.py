@@ -217,6 +217,65 @@ def live_session(sid: str) -> dict | None:
     return None
 
 
+def live_session_peer(sid: str) -> dict | None:
+    """Return the live interactive session's peer token + messaging socket path.
+    The inbox auth key lives in ~/.claude/sessions/<pid>.<hash>.key (JSON peerToken)."""
+    ls = live_session(sid)
+    if not ls:
+        return None
+    sock = (ls.get("messagingSocketPath") or "").strip()
+    if not sock:
+        return None
+    pid = ls.get("pid")
+    token = ""
+    try:
+        for fn in os.listdir(SESSIONS_DIR):
+            if fn.startswith(str(pid) + ".") and fn.endswith(".key"):
+                with open(os.path.join(SESSIONS_DIR, fn), encoding="utf-8") as f:
+                    token = (json.load(f).get("peerToken") or "").strip()
+                if token:
+                    break
+    except Exception:
+        pass
+    if not token:
+        return None
+    return {"pid": pid, "socket": sock, "peer_token": token, "status": ls.get("status") or "idle"}
+
+
+def pipe_deliver(sock: str, peer_token: str, text: str, sender: str = "gopro-bridge") -> tuple[bool, str]:
+    """Deliver a user message into the running interactive Claude Code process via its
+    named-pipe inbox. This continues the SAME live session (same in-memory context)
+    instead of spawning a second `claude -p --resume` process that would fork the
+    transcript. Protocol (from claude's own debug log): on one connection write two
+    newline-delimited JSON lines: {"type":"auth","token":<peerToken>} and
+    {"type":"user","message":{"role":"user","content":<text>},"from":<sender>}.
+    Windows named pipes need one write on a handle opened O_WRONLY; Unix uses AF_UNIX."""
+    payload = (json.dumps({"type": "auth", "token": peer_token}) + "\n" +
+               json.dumps({"type": "user", "message": {"role": "user", "content": text}, "from": sender}) + "\n").encode("utf-8")
+    try:
+        if os.name == "nt":
+            fd = os.open(sock, os.O_WRONLY | os.O_BINARY)
+            try:
+                n = os.write(fd, payload)
+            finally:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            if n <= 0:
+                return False, "pipe wrote 0 bytes"
+            return True, "ok"
+        else:
+            import socket as _socket
+            with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as sk:
+                sk.settimeout(5)
+                sk.connect(sock)
+                sk.sendall(payload)
+            return True, "ok"
+    except Exception as e:
+        return False, repr(e)
+
+
 # ---------------------------------------------------------------- transcript
 def content_blocks(content):
     if isinstance(content, str):
@@ -481,6 +540,22 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
     with RUNNING_LOCK:
         if sid in RUNNING and not RUNNING[sid]["done"]:
             return None, "session is busy (a turn is already running)"
+        st = None
+        if not new_session:
+            peer = live_session_peer(sid)
+            if peer and peer.get("status") != "busy":
+                ok, why = pipe_deliver(peer["socket"], peer["peer_token"], prompt)
+                if ok:
+                    # A pipe-delivered turn runs inside the VS Code process. We cannot
+                    # stream its stdout here; watch the transcript mtime for the answer
+                    # and signal completion so the phone UI can refresh its history.
+                    st = {"started": time.time(), "proc": None, "text": "", "result": "", "error": "",
+                          "done": False, "session_id": sid, "cost": None, "usage": None, "model": "",
+                          "tools": [], "turns": 0, "via": "pipe", "pipe_peer": peer}
+                    RUNNING[sid] = st
+                    _emit(sid, {"kind": "init", "model": "", "session_id": sid, "via": "pipe"})
+                    threading.Thread(target=_watch_pipe_turn, args=(sid, st, peer), daemon=True).start()
+                    return st, None
         if new_session:
             wd = cwd or (WORKSPACES[0] if WORKSPACES else os.getcwd())
         else:
@@ -488,6 +563,54 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
         st = _spawn_claude(sid, prompt, new_session, wd, model, effort)
         RUNNING[sid] = st
     return st, None
+
+
+def _watch_pipe_turn(sid: str, st: dict, peer: dict):
+    """Poll the live session's status/transcript while a pipe-delivered turn runs.
+    Emit 'done' when the VS Code process goes idle and has appended to the transcript."""
+    start_rev = session_rev(sid)
+    start_size = 0
+    path = find_session_file(sid)
+    try:
+        start_size = os.path.getsize(path) if path else 0
+    except Exception:
+        pass
+    status_seen_busy = False
+    last_rev = start_rev
+    deadline = time.time() + (ARGS.pipe_turn_timeout if ARGS else 1800)
+    while time.time() < deadline:
+        time.sleep(1.0)
+        ls = live_session(sid) or {}
+        status = ls.get("status") or ""
+        if status == "busy":
+            status_seen_busy = True
+        rev = session_rev(sid)
+        if rev != last_rev:
+            last_rev = rev
+        # done: process is idle again and transcript grew (or went busy then idle)
+        grew = False
+        try:
+            if path and os.path.exists(path):
+                grew = os.path.getsize(path) > start_size
+        except Exception:
+            pass
+        if (status_seen_busy and status != "busy") or (status != "busy" and grew and time.time() - st["started"] > 6):
+            # give the idle writer a moment to flush its final transcript rows
+            time.sleep(1.5)
+            st["done"] = True
+            st["ended"] = time.time()
+            st["result"] = ""
+            _emit(sid, {"kind": "done", "result": "", "error": "", "cost": None, "usage": None, "turns": None, "via": "pipe"})
+            with RUNNING_LOCK:
+                if RUNNING.get(sid) is st:
+                    RUNNING.pop(sid, None)
+            return
+    st["error"] = "pipe-delivered turn timed out waiting for the live session to go idle"
+    st["done"] = True
+    _emit(sid, {"kind": "done", "result": "", "error": st["error"], "via": "pipe"})
+    with RUNNING_LOCK:
+        if RUNNING.get(sid) is st:
+            RUNNING.pop(sid, None)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1059,6 +1182,8 @@ def main():
     ap.add_argument("--token", default=os.environ.get("BRIDGE_TOKEN", ""))
     ap.add_argument("--workspace", action="append", default=[], help="workspace dir to expose (repeatable; default: current dir)")
     ap.add_argument("--claude", default=os.environ.get("CLAUDE_BIN", "claude"))
+    ap.add_argument("--pipe-turn-timeout", type=float, default=3600.0,
+                    help="seconds to wait for a pipe-delivered turn in a live interactive session")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
     TOKEN = ARGS.token.strip()
