@@ -43,6 +43,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
@@ -322,6 +323,124 @@ def pipe_deliver(sock: str, peer_token: str, text: str, sender: str = "gopro-bri
             return True, "ok"
     except Exception as e:
         return False, repr(e)
+
+
+SUGGEST_MODEL = os.environ.get("BRIDGE_SUGGEST_MODEL", "skyline/deepseek-v4.1-flash-abliterated")
+_SUGGEST_KEYS: dict = {"path": None, "token": "", "at": 0.0}
+
+
+def _ccr_token() -> str:
+    """Read the local CCR profile token (same one claude uses via apiKeyHelper)."""
+    if _SUGGEST_KEYS["token"] and time.time() - _SUGGEST_KEYS["at"] < 300:
+        return _SUGGEST_KEYS["token"]
+    tok = ""
+    cands = []
+    if _SUGGEST_KEYS["path"]:
+        cands.append(_SUGGEST_KEYS["path"])
+    appdata = os.environ.get("APPDATA") or ""
+    if appdata:
+        cands.append(os.path.join(appdata, "claude-code-router", "bin", "ccr-claude-code-api-key-default-claude-code.cmd"))
+    cands.append(os.path.expanduser("~/.claude-code-router/bin/ccr-claude-code-api-key-default-claude-code.cmd"))
+    for c in cands:
+        try:
+            if os.path.isfile(c):
+                raw = open(c, encoding="utf-8", errors="replace").read()
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("@") or line.startswith(":"):
+                        continue
+                    if line.lower().startswith("echo "):
+                        line = line[5:].strip()
+                    if line:
+                        tok = line.strip('"')
+                if tok:
+                    _SUGGEST_KEYS.update(path=c, token=tok, at=time.time())
+                    return tok
+        except Exception:
+            pass
+    return tok
+
+
+def _gateway_url() -> str:
+    base = os.environ.get("ANTHROPIC_BASE_URL") or ""
+    if not base:
+        try:
+            st = json.load(open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8"))
+            base = ((st.get("env") or {}).get("ANTHROPIC_BASE_URL")) or ""
+        except Exception:
+            base = ""
+    return (base or "http://127.0.0.1:3456").rstrip("/")
+
+
+def suggest_next_prompt(sid: str, typed: str = "") -> str:
+    """Predicted next user message (like Claude Code's inline prompt suggestion).
+    Uses a tiny, capped call against whatever gateway claude itself uses (CCR),
+    with a short timeout and a 15s per-session cache so typing doesn't spam calls."""
+    sid = re.sub(r"[^a-zA-Z0-9-]", "", sid or "")
+    if not sid:
+        return ""
+    typed = (typed or "").strip()
+    now = time.time()
+    cache = _SUGGEST_CACHE.get(sid)
+    if cache and cache.get("typed") == typed and now - cache.get("at", 0) < 15:
+        return cache.get("text", "")
+    # load_history returns the last N *rows*; tool-heavy turns can push the
+    # text-bearing messages (and the user's own prompt) out of that window, so pull
+    # a generous window and keep only text-bearing rows.
+    rows, _meta = load_history(sid, limit=400)
+    convo = []
+    for r in rows:
+        txts = [p.get("text", "") for p in r.get("parts", []) if p.get("type") == "text"]
+        if not txts:
+            continue
+        s_ = " ".join(txts).strip().replace("\n", " ")
+        if not s_:
+            continue
+        if s_.startswith("Another Claude session sent a message:"):
+            # phone-injected prompt: strip claude's peer framing so the model sees the real ask
+            s_ = s_.split("\n\nThis came from another Claude session", 1)[0]
+            s_ = s_.replace("Another Claude session sent a message:", "").strip()
+        convo.append(("User: " if r["role"] == "user" else "Assistant: ") + s_[:900])
+    convo = convo[-6:]
+    if not convo:
+        return ""
+    prompt = (
+        "You predict the user's next message in a chat with a coding assistant.\n"
+        "Below is the recent conversation. Reply with ONLY the next message the user is most likely to send, "
+        "in the user's language (Chinese if the user writes Chinese), at most 24 characters, no quotes, no explanation.\n"
+        + ("The user has already typed the beginning below; return ONLY the complete message continuing what they typed: " + typed[:200] + "\n" if typed else "")
+        + "---\n" + "\n".join(convo[-6:]) + "\n---\nNext user message:"
+    )
+    out = ""
+    try:
+        token = _ccr_token()
+        base = _gateway_url()
+        body = json.dumps({"model": SUGGEST_MODEL, "max_tokens": 96,
+                           "thinking": {"type": "disabled"},
+                           "messages": [{"role": "user", "content": prompt}]}).encode()
+        req = urllib.request.Request(base + "/v1/messages", data=body, method="POST", headers={
+            "content-type": "application/json", "anthropic-version": "2023-06-01",
+            "x-api-key": token, "authorization": "Bearer " + token,
+            "User-Agent": "claude-cli/2.1.348 (external, cli)"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=12) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        c = j.get("content") or []
+        txt = " ".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
+        txt = txt.strip().strip('"').strip("'").splitlines()[0] if txt else ""
+        if len(txt) > 60:
+            txt = txt[:60]
+        out = txt
+    except Exception:
+        out = cache.get("text", "") if cache else ""
+    _SUGGEST_CACHE[sid] = {"typed": typed, "at": now, "text": out}
+    if len(_SUGGEST_CACHE) > 64:
+        for k in list(_SUGGEST_CACHE)[:32]:
+            _SUGGEST_CACHE.pop(k, None)
+    return out
+
+
+_SUGGEST_CACHE: dict = {}
 
 
 # ---------------------------------------------------------------- transcript
@@ -803,6 +922,9 @@ main{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:
 .att .n{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .att .x{cursor:pointer;opacity:.7;font-weight:700;padding:0 2px}
 .att .up{opacity:.6}
+.ghost{display:none;align-items:center;gap:8px;margin-top:8px;padding:2px 4px;color:var(--mut);font-size:15px;font-style:italic;cursor:pointer;user-select:none}
+.ghost .gtext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghost .key{flex:0 0 auto;font-style:normal;font-size:12px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut);background:var(--panel2)}
 .composer{display:flex;gap:8px;padding-top:8px;align-items:flex-end}
 .composer textarea{flex:1;min-height:44px;max-height:160px;resize:vertical;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit}
 .msg .img{max-width:min(100%,320px);max-height:320px;border-radius:10px;margin-top:6px;display:block}
@@ -955,6 +1077,7 @@ async function showSession(sid){
    <main id="msgs"></main>
    <div class="composer-wrap">
      <div class="attachments" id="attachments" style="display:none"></div>
+     <div class="ghost" id="ghost" title="点击或按 Tab 采纳"><span class="gtext" id="gtext"></span><span class="key">Tab</span></div>
      <div class="composer">
        <input type="file" id="fileInput" multiple hidden onchange="onPickFiles(this)">
        <button class="iconbtn" title="上传图片/文件" onclick="document.getElementById('fileInput').click()">📎</button>
@@ -962,8 +1085,13 @@ async function showSession(sid){
        <button class="pri" id="send" onclick="sendMsg()">发送</button>
      </div>
    </div>`;
-  $('#input').addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); sendMsg(); }});
+  $('#input').addEventListener('keydown', e=>{
+    if(e.key==='Tab' && !e.shiftKey && ghostText){ e.preventDefault(); acceptGhost(); return; }
+    if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); sendMsg(); }
+  });
   $('#input').addEventListener('paste', onPasteFiles);
+  $('#input').addEventListener('input', onInputSuggest);
+  $('#ghost').addEventListener('click', acceptGhost);
   const msgsEl = $('#msgs');
   msgsEl.addEventListener('dragover', e=>{ e.preventDefault(); });
   msgsEl.addEventListener('drop', e=>{ const fs = Array.from(e.dataTransfer?.files || []); if(fs.length){ e.preventDefault(); for(const f of fs) uploadFile(f); } });
@@ -1003,7 +1131,7 @@ function listen(sid){
       if(txt) addAssistantBubble(txt);
       else if(d.error) addAssistantBubble('⚠ ' + d.error);
       liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
-      setBusy(false); histRev=''; syncHistory(view.sid);
+      setBusy(false); histRev=''; syncHistory(view.sid); requestSuggestionSoon(1500);
     }
   };
   es.onerror = () => {
@@ -1052,13 +1180,51 @@ function updateLive(){
   scrollBottom();
 }
 
+let ghostText='', ghostTimer=null, ghostSeq=0;
+function hideGhost(){ ghostText=''; const g=$('#ghost'); if(g) g.style.display='none'; }
+function showGhost(t){
+  if(!t){ hideGhost(); return; }
+  const inp=$('#input'); if(!inp || inp.value.trim()){ /* typing: still allow suffix-style hint */ }
+  ghostText=t;
+  const g=$('#ghost'); if(g){ $('#gtext').textContent=t; g.style.display='flex'; }
+}
+function acceptGhost(){
+  if(!ghostText) return;
+  const inp=$('#input'); if(!inp) return;
+  inp.value = ghostText; hideGhost(); inp.focus();
+  onInputSuggest();
+}
+async function fetchSuggest(typed){
+  if(view.name!=='session') return;
+  const seq = ++ghostSeq;
+  try{
+    const d = await api('/api/suggest', {q:{sid:view.sid, text:typed||''}});
+    if(seq !== ghostSeq) return;                 // stale response
+    if(busy) return;
+    const inp=$('#input'); if(!inp) return;
+    if(typed && inp.value.trim() !== typed) return; // user kept typing
+    showGhost(d.suggestion || '');
+  }catch(e){}
+}
+function onInputSuggest(){
+  clearTimeout(ghostTimer);
+  const inp=$('#input'); if(!inp) return;
+  const v = inp.value.trim();
+  ghostSeq++; hideGhost();
+  if(busy) return;
+  ghostTimer = setTimeout(()=>fetchSuggest(v), v ? 500 : 150);
+}
+function requestSuggestionSoon(delay=1200){
+  setTimeout(()=>{ if(view.name==='session' && !busy && !ghostText && $('#input')) onInputSuggest(); }, delay);
+}
+
 async function sendMsg(){
   if(busy) return;
   const inp = $('#input'); const text = inp.value.trim();
   if(pendingFiles.some(f=>f.uploading)){ toast('文件还在上传，请稍候…'); return; }
   const files = pendingFiles.filter(f=>f.path).map(f=>({path:f.path, name:f.name, size:f.size, previewUrl:f.previewUrl}));
   if(!text && !files.length) return;
-  inp.value=''; addUserBubble(text, files);
+  inp.value=''; hideGhost(); addUserBubble(text, files);
   pendingFiles = []; renderPending();
   setBusy(true); liveText=''; liveTools=[];
   try{
@@ -1091,7 +1257,7 @@ async function syncHistory(sid){
     if(document.visibilityState==='hidden') return;
     // Another surface (VS Code / another tab / bridge turn) appended to the transcript:
     // re-render when not actively showing a live local stream, otherwise leave the live bubble alone
-    if(!busy) redrawHistory(d);
+    if(!busy){ redrawHistory(d); const last = (d.history||[]).slice(-1)[0]; if(last && last.role==='assistant') requestSuggestionSoon(1500); }
   }catch(e){}
 }
 function listenHistory(sid){
@@ -1185,6 +1351,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/sessions":
             return self._json(200, {"sessions": list_sessions(), "workspaces": WORKSPACES})
+        if p == "/api/suggest":
+            sid = (parse_qs(u.query).get("sid") or [""])[0]
+            txt = (parse_qs(u.query).get("text") or [""])[0]
+            return self._json(200, {"suggestion": suggest_next_prompt(sid, txt)})
         if p.startswith("/api/sessions/") and p.endswith("/status"):
             sid = p[len("/api/sessions/"):-len("/status")]
             with RUNNING_LOCK:
