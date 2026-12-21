@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""gopro-bridge — a tiny web/phone UI in front of Claude Code sessions on THIS
+machine (the laptop where you run Claude Code, incl. the VS Code extension).
+
+Why this exists: your Claude Code uses a relay key (claude-code-router on
+127.0.0.1:3456), so the official cloud/Remote Control is not usable. This
+bridge runs locally next to Claude Code, reuses the exact same
+~/.claude/projects/<cwd>/*.jsonl transcripts and the same `claude` CLI +
+settings (relay), and serves a mobile-friendly web UI + PWA (Android/iOS).
+
+What it does
+  * lists Claude Code sessions of one or more workspaces (read from ~/.claude/projects)
+  * opens any session and renders its history (user text, assistant text, tool calls, results)
+  * sends a message by running the same session:
+        claude -p --resume <session-id> --output-format stream-json --verbose ...
+    so the SAME conversation (transcript + context) continues — identical whether
+    you talk from VS Code, this web UI, or the phone.
+  * can create a brand new session (-p --session-id <uuid>)
+  * streams live progress lines (SSE) while Claude is answering
+  * works offline from the internet if reverse-proxied on the VPS (recommended,
+    see bridge-proxy in gopro-bridge: it forwards /bridge/* to this laptop via an
+    outbound SSH tunnel; no inbound port needed on the laptop)
+
+Run:
+  python gopro-bridge.py --host 127.0.0.1 --port 8790 --workspace "D:\\Claude Local" --token SECRET
+Open:
+  http://127.0.0.1:8790/?token=SECRET      (phone: via the VPS reverse proxy)
+
+Security: single shared token (query `?token=` or header `X-Bridge-Token`);
+constant-time compare. Bind 127.0.0.1 unless you are on a trusted LAN.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+HOME = os.path.expanduser("~")
+CLAUDE_DIR = os.path.join(HOME, ".claude")
+PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
+SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
+
+# ---------------------------------------------------------------- config
+ARGS = None
+TOKEN = ""
+WORKSPACES: list[str] = []
+CLAUDE_BIN = "claude"
+# one running turn per session at a time; session_id -> {proc, log, started}
+RUNNING: dict[str, dict] = {}
+RUNNING_LOCK = threading.Lock()
+EVENTS: dict[str, list] = {}  # session_id -> list of (ts, event) for SSE
+EVENTS_LOCK = threading.Lock()
+
+
+def project_slug(cwd: str) -> str:
+    """Claude Code's project directory name: path with non-alnum -> '-', lowercased drive."""
+    p = os.path.abspath(cwd)
+    p = p.replace(":", "-")
+    p = re.sub(r"[\\/]+", "-", p)
+    p = re.sub(r"[^A-Za-z0-9-]", "-", p)
+    return p
+
+
+def find_project_dir(cwd: str) -> str | None:
+    """Resolve the actual projects/<slug> dir for cwd; falls back to a scan."""
+    slug = project_slug(cwd)
+    cand = os.path.join(PROJECTS_DIR, slug)
+    if os.path.isdir(cand):
+        return cand
+    # scan for a project dir whose jsonl files carry this cwd
+    want = os.path.abspath(cwd).lower()
+    try:
+        for name in os.listdir(PROJECTS_DIR):
+            d = os.path.join(PROJECTS_DIR, name)
+            if not os.path.isdir(d):
+                continue
+            for fn in os.listdir(d)[:50]:
+                if not fn.endswith(".jsonl"):
+                    continue
+                try:
+                    with open(os.path.join(d, fn), encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if '"cwd"' in line:
+                                j = json.loads(line)
+                                if str(j.get("cwd", "")).lower() == want:
+                                    return d
+                                break
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
+def read_session_meta(path: str) -> dict:
+    """Extract summary info for a session jsonl: title, times, message count, cwd."""
+    title = ""
+    cwd = ""
+    msgs = 0
+    last_ts = ""
+    first_user = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"ai-title"' in line:
+                    try:
+                        title = json.loads(line).get("aiTitle") or title
+                    except Exception:
+                        pass
+                    continue
+                if '"type":"user"' in line or '"type":"assistant"' in line or '"cwd"' in line:
+                    try:
+                        j = json.loads(line)
+                    except Exception:
+                        continue
+                    t = j.get("type")
+                    if j.get("cwd") and not cwd:
+                        cwd = j["cwd"]
+                    if t == "user":
+                        msgs += 1
+                        if not first_user:
+                            c = j.get("message", {}).get("content")
+                            if isinstance(c, str):
+                                first_user = c.strip()[:80]
+                            elif isinstance(c, list):
+                                for b in c:
+                                    if isinstance(b, dict) and b.get("type") == "text":
+                                        first_user = (b.get("text") or "").strip()[:80]
+                                        break
+                            if first_user.startswith("<"):
+                                first_user = ""
+                    elif t == "assistant":
+                        msgs += 1
+                    ts = j.get("timestamp") or ""
+                    if ts and ts > last_ts:
+                        last_ts = ts
+    except Exception:
+        pass
+    return {
+        "session_id": os.path.splitext(os.path.basename(path))[0],
+        "title": title or first_user or "(untitled)",
+        "cwd": cwd,
+        "messages": msgs,
+        "last_ts": last_ts,
+        "mtime": os.path.getmtime(path),
+    }
+
+
+def list_sessions(limit: int = 60) -> list[dict]:
+    out = []
+    for cwd in WORKSPACES:
+        d = find_project_dir(cwd)
+        if not d:
+            continue
+        try:
+            files = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".jsonl")]
+        except Exception:
+            continue
+        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for p in files[:limit]:
+            m = read_session_meta(p)
+            m["workspace"] = cwd
+            out.append(m)
+    out.sort(key=lambda m: m["mtime"], reverse=True)
+    return out
+
+
+def find_session_file(sid: str) -> str | None:
+    sid = re.sub(r"[^a-zA-Z0-9-]", "", sid)
+    for cwd in WORKSPACES:
+        d = find_project_dir(cwd)
+        if d:
+            p = os.path.join(d, sid + ".jsonl")
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def live_session(sid: str) -> dict | None:
+    """Check ~/.claude/sessions/<pid>.json for a live interactive process of this session."""
+    try:
+        for fn in os.listdir(SESSIONS_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(SESSIONS_DIR, fn), encoding="utf-8") as f:
+                    j = json.load(f)
+                if j.get("sessionId") == sid:
+                    return j
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- transcript
+def content_blocks(content):
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return content
+    return []
+
+
+def load_history(sid: str, limit: int = 200) -> tuple[list, dict | None]:
+    path = find_session_file(sid)
+    if not path:
+        return [], None
+    meta = read_session_meta(path)
+    # read last `limit` message rows (streaming scan)
+    rows: list = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not ('"type":"user"' in line or '"type":"assistant"' in line):
+                continue
+            try:
+                j = json.loads(line)
+            except Exception:
+                continue
+            t = j.get("type")
+            if t not in ("user", "assistant"):
+                continue
+            if j.get("isSidechain"):
+                continue
+            msg = j.get("message") or {}
+            blocks = content_blocks(msg.get("content"))
+            parts = []
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text":
+                    txt = (b.get("text") or "").strip()
+                    if txt:
+                        parts.append({"type": "text", "text": txt})
+                elif bt == "thinking":
+                    txt = (b.get("thinking") or "").strip()
+                    if txt:
+                        parts.append({"type": "thinking", "text": txt[:2000]})
+                elif bt == "tool_use":
+                    parts.append({"type": "tool_use", "name": b.get("name"), "input": b.get("input")})
+                elif bt == "tool_result":
+                    c = b.get("content")
+                    s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)[:800]
+                    parts.append({"type": "tool_result", "text": (s or "")[:1200], "is_error": bool(b.get("is_error"))})
+            if not parts:
+                continue
+            # skip pure tool_result user rows for readability (keep them out unless error)
+            if t == "user" and all(p["type"] == "tool_result" for p in parts):
+                errs = [p for p in parts if p.get("is_error")]
+                if not errs:
+                    continue
+                parts = errs
+            rows.append({"role": t, "ts": j.get("timestamp") or "", "parts": parts})
+    rows = rows[-limit:]
+    return rows, meta
+
+
+# ---------------------------------------------------------------- running claude
+def _emit(sid: str, event: dict):
+    with EVENTS_LOCK:
+        EVENTS.setdefault(sid, []).append((time.time(), event))
+        if len(EVENTS[sid]) > 2000:
+            del EVENTS[sid][:-1000]
+    for q in _SUBSCRIBERS.get(sid, []):
+        try:
+            q.put(event)
+        except Exception:
+            pass
+
+
+_SUBSCRIBERS: dict[str, list] = {}
+_SUB_LOCK = threading.Lock()
+
+
+def _spawn_claude(sid: str, prompt: str, new_session: bool, cwd: str, model: str | None, effort: str | None):
+    cmd = [CLAUDE_BIN, "-p", "--output-format", "stream-json", "--verbose",
+           "--permission-mode", "bypassPermissions"]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    if new_session:
+        cmd += ["--session-id", sid]
+    else:
+        cmd += ["--resume", sid]
+    st = {"started": time.time(), "proc": None, "text": "", "result": "", "error": "", "done": False,
+          "session_id": sid, "cost": None, "usage": None, "model": "", "tools": [], "turns": 0}
+
+    def run():
+        try:
+            p = subprocess.Popen(
+                cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            st["proc"] = p
+            # send prompt via stdin as plain text (safe for any characters)
+            try:
+                p.stdin.write(prompt)
+                p.stdin.close()
+            except Exception:
+                pass
+            for line in p.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    j = json.loads(line)
+                except Exception:
+                    continue
+                t = j.get("type")
+                if t == "system" and j.get("subtype") == "init":
+                    st["model"] = j.get("model", "")
+                    st["tools"] = j.get("tools", [])
+                    _emit(sid, {"kind": "init", "model": st["model"], "session_id": j.get("session_id")})
+                elif t == "assistant":
+                    msg = j.get("message") or {}
+                    for b in msg.get("content") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        if b.get("type") == "text" and b.get("text"):
+                            st["text"] += b["text"]
+                            _emit(sid, {"kind": "delta", "text": b["text"]})
+                        elif b.get("type") == "tool_use":
+                            _emit(sid, {"kind": "tool", "name": b.get("name"), "input": b.get("input")})
+                elif t == "result":
+                    st["result"] = j.get("result", "")
+                    st["cost"] = j.get("total_cost_usd")
+                    st["usage"] = j.get("usage")
+                    st["turns"] = j.get("num_turns")
+                    if j.get("is_error"):
+                        st["error"] = str(j.get("result") or "error")
+                elif t == "stream_event":
+                    ev = j.get("event") or {}
+                    if ev.get("type") == "content_block_delta":
+                        d = ev.get("delta") or {}
+                        if d.get("type") == "text_delta" and d.get("text"):
+                            # partial streaming; the final assistant block also arrives, so do not append to st["text"]
+                            _emit(sid, {"kind": "partial", "text": d["text"]})
+            rc = p.wait(timeout=30)
+            err = ""
+            try:
+                err = p.stderr.read()
+            except Exception:
+                pass
+            if rc != 0 and not st["result"] and not st["error"]:
+                st["error"] = (err or f"claude exited {rc}")[:2000]
+        except FileNotFoundError:
+            st["error"] = f"claude executable not found: {CLAUDE_BIN}"
+        except Exception as e:
+            st["error"] = repr(e)
+        finally:
+            st["done"] = True
+            st["ended"] = time.time()
+            _emit(sid, {"kind": "done", "result": st["result"], "error": st["error"],
+                        "cost": st["cost"], "usage": st["usage"], "turns": st["turns"]})
+            with RUNNING_LOCK:
+                if RUNNING.get(sid, {}).get("proc") is st:
+                    RUNNING.pop(sid, None)
+
+    th = threading.Thread(target=run, name=f"claude-{sid[:8]}", daemon=True)
+    th.start()
+    return st
+
+
+def resolve_cwd_for_session(sid: str) -> str:
+    p = find_session_file(sid)
+    if p:
+        # directory of the project: map back via WORKSPACES first, else read cwd from the file
+        for cwd in WORKSPACES:
+            d = find_project_dir(cwd)
+            if d and os.path.abspath(p).startswith(os.path.abspath(d) + os.sep):
+                return cwd
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"cwd"' in line:
+                        j = json.loads(line)
+                        if j.get("cwd"):
+                            return j["cwd"]
+        except Exception:
+            pass
+    return WORKSPACES[0] if WORKSPACES else os.getcwd()
+
+
+def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | None = None,
+               effort: str | None = None, cwd: str | None = None):
+    with RUNNING_LOCK:
+        if sid in RUNNING and not RUNNING[sid]["done"]:
+            return None, "session is busy (a turn is already running)"
+        if new_session:
+            wd = cwd or (WORKSPACES[0] if WORKSPACES else os.getcwd())
+        else:
+            wd = resolve_cwd_for_session(sid)
+        st = _spawn_claude(sid, prompt, new_session, wd, model, effort)
+        RUNNING[sid] = st
+    return st, None
+
+
+# ---------------------------------------------------------------- HTTP
+HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon.png">
+<title>Claude Bridge</title>
+<style>
+:root{--bg:#0b1020;--panel:#131a2e;--panel2:#1b2340;--line:#2a3557;--fg:#e8ecf7;--mut:#93a0c2;--acc:#6b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b}
+@media(prefers-color-scheme:light){:root{--bg:#f4f6fb;--panel:#fff;--panel2:#eef1f8;--line:#d9dfec;--fg:#1a2036;--mut:#5b6684;--acc:#3f61e6}}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
+#app{display:flex;flex-direction:column;height:100dvh}
+header{display:flex;align-items:center;gap:8px;padding:10px 12px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+header .t{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:14px}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.5}
+main{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px;-webkit-overflow-scrolling:touch}
+.msg{max-width:min(92%,860px);border-radius:14px;padding:10px 12px;border:1px solid var(--line);white-space:pre-wrap;word-break:break-word}
+.msg.user{align-self:flex-end;background:var(--acc);color:#fff;border-color:var(--acc)}
+.msg.assistant{align-self:flex-start;background:var(--panel)}
+.msg .ts{font-size:11px;opacity:.6;margin-top:6px}
+.msg details{margin:4px 0;opacity:.85;font-size:12px}
+.msg details pre{white-space:pre-wrap;margin:4px 0 0;max-height:220px;overflow:auto;background:var(--panel2);padding:6px;border-radius:8px}
+.msg.assistant .live{opacity:.75;font-size:12px;color:var(--mut);margin-top:4px}
+.tool{font-size:12px;color:var(--mut);margin-top:4px}
+.composer{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line)}
+.composer textarea{flex:1;min-height:44px;max-height:160px;resize:vertical;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit}
+.list{padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px}
+.card .title{font-weight:600;margin-bottom:4px}
+.card .sub{font-size:12px;color:var(--mut);display:flex;gap:8px;flex-wrap:wrap}
+.badge{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--mut)}
+.badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
+.badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+.badge.err{color:var(--err)}
+a{color:inherit;text-decoration:none}
+.bar{display:flex;gap:8px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
+.bar .grow{flex:1}
+select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:6px 8px;font:inherit}
+.pill{font-size:12px;color:var(--mut)}
+.toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:#000c;color:#fff;padding:8px 14px;border-radius:10px;font-size:13px;display:none;z-index:20}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--mut);border-top-color:var(--acc);border-radius:50%;animation:s 1s linear infinite;vertical-align:middle}
+@keyframes s{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div class="toast" id="toast"></div>
+<script>
+const $ = (s,r=document)=>r.querySelector(s);
+const esc = s => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('bridge_token') || '';
+if (TOKEN) localStorage.setItem('bridge_token', TOKEN);
+const q = (p, extra={}) => { const u = new URL(location.origin + p); u.searchParams.set('token', TOKEN); for (const [k,v] of Object.entries(extra)) if (v!=null) u.searchParams.set(k, v); return u; };
+const api = (p, opt={}) => fetch(q(p, opt.q||{}), {...opt, headers: {'X-Bridge-Token': TOKEN, ...(opt.headers||{})}}).then(async r=>{ if(!r.ok) throw new Error((await r.text()).slice(0,300)); return r.json(); });
+let toastT;
+function toast(m){ const t=$('#toast'); t.textContent=m; t.style.display='block'; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display='none',2200); }
+function fmt(ts){ if(!ts) return ''; try{ const d=new Date(ts); return d.toLocaleString(); }catch(e){ return ts; } }
+
+// ---------------- views
+let view = {name:'list'};
+
+async function showList(){
+  view = {name:'list'};
+  const app = $('#app');
+  app.innerHTML = `<header><div class="t">Claude Bridge · 会话</div><button onclick="showList()">刷新</button><button class="pri" onclick="newSession()">新会话</button></header><div class="list" id="list"><div class="pill">加载中…</div></div>`;
+  try{
+    const d = await api('/api/sessions');
+    const el = $('#list');
+    if(!d.sessions.length){ el.innerHTML = '<div class="pill">没有会话</div>'; return; }
+    el.innerHTML = d.sessions.map(s=>`<a class="card" href="javascript:void(0)" onclick="showSession('${esc(s.session_id)}')">
+      <div class="title">${esc(s.title)}</div>
+      <div class="sub"><span class="badge">${esc(s.workspace.split(/[\\\\/]/).pop())}</span><span>${s.messages} 条</span><span>${esc(fmt(s.last_ts))}</span></div>
+      <div class="sub" style="margin-top:6px;font-family:monospace">${esc(s.session_id.slice(0,8))}</div></a>`).join('');
+  }catch(e){ $('#list').innerHTML = `<div class="badge err">${esc(e.message)}</div>`; }
+}
+
+async function newSession(){
+  const cwd = prompt('工作目录（默认第一个 workspace）:') || '';
+  const title = prompt('会话名称（可空）:') || '';
+  const d = await api('/api/sessions/new', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cwd, title})});
+  showSession(d.session_id);
+}
+
+let cur = null, es = null, busy = false, liveText = '';
+function addUserBubble(text){
+  const m = document.createElement('div'); m.className='msg user'; m.innerHTML = esc(text);
+  $('#msgs').appendChild(m); scrollBottom();
+}
+function addAssistantBubble(text, extra=''){
+  const m = document.createElement('div'); m.className='msg assistant';
+  m.innerHTML = esc(text) + extra;
+  $('#msgs').appendChild(m); scrollBottom(); return m;
+}
+function renderParts(parts){
+  let h = '';
+  for(const p of parts){
+    if(p.type==='text') h += esc(p.text);
+    else if(p.type==='thinking') h += `<details><summary>thinking</summary><pre>${esc(p.text)}</pre></details>`;
+    else if(p.type==='tool_use') h += `<div class="tool">🛠 ${esc(p.name||'')} <code>${esc(JSON.stringify(p.input??null).slice(0,300))}</code></div>`;
+    else if(p.type==='tool_result') h += `<details${p.is_error?' open':''}><summary>${p.is_error?'工具错误':'工具结果'}</summary><pre>${esc(p.text||'')}</pre></details>`;
+  }
+  return h;
+}
+function scrollBottom(){ const m=$('#msgs'); if(m) m.scrollTop = m.scrollHeight; }
+
+async function showSession(sid){
+  view = {name:'session', sid};
+  if(es){ es.close(); es=null; }
+  const app = $('#app');
+  app.innerHTML = `<header><button onclick="showList()">←</button><div class="t" id="stitle">…</div><span id="status" class="pill"></span></header>
+   <main id="msgs"></main>
+   <div class="composer"><textarea id="input" rows="1" placeholder="输入消息…"></textarea><button class="pri" id="send" onclick="sendMsg()">发送</button></div>`;
+  $('#input').addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); sendMsg(); }});
+  try{
+    const d = await api('/api/sessions/' + sid);
+    $('#stitle').textContent = (d.meta && d.meta.title) || sid.slice(0,8);
+    const msgs = $('#msgs');
+    for(const r of d.history){
+      const m = document.createElement('div'); m.className = 'msg ' + r.role;
+      m.innerHTML = renderParts(r.parts) + (r.ts? `<div class="ts">${esc(fmt(r.ts))}</div>`:'');
+      msgs.appendChild(m);
+    }
+    scrollBottom();
+    if(d.running){ setBusy(true); listen(sid); }
+    listenHistory(sid);
+  }catch(e){ $('#msgs').innerHTML = `<div class="badge err">${esc(e.message)}</div>`; }
+}
+
+function setBusy(b){ busy=b; const s=$('#send'); if(s){ s.disabled=b; s.textContent = b?'…':'发送'; } const st=$('#status'); if(st) st.innerHTML = b? '<span class="spin"></span> 回答中':''; }
+
+function listen(sid){
+  if(es) es.close();
+  es = new EventSource(q('/api/stream', {sid}).toString());
+  es.onmessage = ev => {
+    let d; try{ d = JSON.parse(ev.data); }catch(e){ return; }
+    if(d.kind==='partial'){ liveText += d.text; updateLive(); }
+    else if(d.kind==='delta'){ /* final block handled below */ }
+    else if(d.kind==='tool'){ liveTools.push(d); updateLive(); }
+    else if(d.kind==='init'){ /* model */ }
+    else if(d.kind==='done'){
+      es.close(); es=null;
+      const txt = (d.result && d.result.trim()) ? d.result : liveText;
+      if(txt) addAssistantBubble(txt);
+      else if(d.error) addAssistantBubble('⚠ ' + d.error);
+      liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
+      setBusy(false);
+    }
+  };
+  es.onerror = () => { /* let browser retry */ };
+}
+
+let liveEl=null, liveTools=[];
+function updateLive(){
+  const msgs=$('#msgs'); if(!msgs) return;
+  if(!liveEl){ liveEl=document.createElement('div'); liveEl.className='msg assistant'; msgs.appendChild(liveEl); }
+  liveEl.innerHTML = `<div class="live">${esc(liveText)}${liveTools.map(t=>`<div class="tool">🛠 ${esc(t.name)} <code>${esc(JSON.stringify(t.input??null).slice(0,200))}</code></div>`).join('')}</div>`;
+  scrollBottom();
+}
+
+async function sendMsg(){
+  if(busy) return;
+  const inp = $('#input'); const text = inp.value.trim(); if(!text) return;
+  inp.value=''; addUserBubble(text);
+  setBusy(true); liveText=''; liveTools=[];
+  try{
+    await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text})});
+    listen(view.sid);
+  }catch(e){ setBusy(false); addAssistantBubble('⚠ ' + e.message); }
+}
+
+let histEs=null;
+function listenHistory(sid){
+  if(histEs) histEs.close();
+  // polling refresh: if another surface (VS Code) answered or user wants sync, refetch on visibility
+  document.onvisibilitychange = async () => { if(document.visibilityState==='visible' && view.name==='session' && view.sid===sid && !busy){ const d = await api('/api/sessions/'+sid); redrawHistory(d); } };
+}
+function redrawHistory(d){
+  const msgs=$('#msgs'); if(!msgs) return; msgs.innerHTML='';
+  for(const r of d.history){
+    const m=document.createElement('div'); m.className='msg '+r.role; m.innerHTML=renderParts(r.parts); msgs.appendChild(m);
+  }
+  scrollBottom();
+}
+
+// boot
+if(!TOKEN){ document.body.innerHTML = '<div style="padding:24px">缺少 token：请在 URL 加上 ?token=…</div>'; }
+else showList();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "gopro-bridge/1"
+
+    def log_message(self, fmt, *args):
+        if ARGS and ARGS.verbose:
+            super().log_message(fmt, *args)
+
+    # ---- auth
+    def _auth(self) -> bool:
+        if not TOKEN:
+            return True
+        tok = self.headers.get("X-Bridge-Token") or ""
+        if not tok:
+            u = urlparse(self.path)
+            tok = (parse_qs(u.query).get("token") or [""])[0]
+        return hmac.compare_digest(tok.encode(), TOKEN.encode())
+
+    def _json(self, code: int, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _text(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        try:
+            return json.loads(raw or b"{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        p = u.path
+        if p in ("/", "/index.html"):
+            return self._text(200, HTML.encode(), "text/html; charset=utf-8")
+        if p == "/manifest.webmanifest":
+            mf = {"name": "Claude Bridge", "short_name": "Bridge", "start_url": "/", "display": "standalone",
+                  "background_color": "#0b1020", "theme_color": "#0b1020",
+                  "icons": [{"src": "/icon.png", "sizes": "192x192", "type": "image/png"}]}
+            return self._json(200, mf)
+        if p == "/icon.png":
+            icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon-192.png")
+            if os.path.isfile(icon):
+                return self._text(200, open(icon, "rb").read(), "image/png")
+            return self._text(404, b"", "image/png")
+        if not self._auth():
+            return self._json(401, {"error": "unauthorized (need ?token=)"})
+
+        if p == "/api/sessions":
+            return self._json(200, {"sessions": list_sessions(), "workspaces": WORKSPACES})
+        if p.startswith("/api/sessions/") and p.endswith("/status"):
+            sid = p[len("/api/sessions/"):-len("/status")]
+            with RUNNING_LOCK:
+                st = RUNNING.get(sid)
+            if st is None:
+                return self._json(200, {"running": False})
+            return self._json(200, {"running": not st["done"], "started": st["started"],
+                                    "text": st.get("text", ""), "result": st.get("result", ""),
+                                    "error": st.get("error", "")})
+        if p.startswith("/api/sessions/"):
+            sid = p[len("/api/sessions/"):]
+            hist, meta = load_history(sid)
+            if meta is None:
+                return self._json(404, {"error": "session not found"})
+            with RUNNING_LOCK:
+                st = RUNNING.get(sid)
+            live = live_session(sid)
+            return self._json(200, {
+                "session_id": sid, "meta": meta, "history": hist,
+                "running": bool(st and not st["done"]),
+                "live_process": {"pid": live.get("pid"), "status": live.get("status")} if live else None,
+            })
+        if p == "/api/stream":
+            sid = (parse_qs(u.query).get("sid") or [""])[0]
+            return self._sse(sid)
+        if p == "/api/health":
+            return self._json(200, {"ok": True, "workspaces": WORKSPACES, "claude": shutil.which(CLAUDE_BIN) or CLAUDE_BIN})
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._auth():
+            return self._json(401, {"error": "unauthorized"})
+        u = urlparse(self.path)
+        p = u.path
+        body = self._body()
+        if p == "/api/sessions/new":
+            cwd = (body.get("cwd") or "").strip() or (WORKSPACES[0] if WORKSPACES else os.getcwd())
+            if os.path.isdir(cwd) is False:
+                return self._json(400, {"error": f"cwd not found: {cwd}"})
+            sid = str(uuid.uuid4())
+            title = (body.get("title") or "").strip()
+            # create the session lazily: seed a first prompt that forges the title
+            first = title or "新会话"
+            prompt = body.get("text") or ""
+            if prompt:
+                st, err = start_turn(sid, prompt, new_session=True, cwd=cwd)
+                if err:
+                    return self._json(409, {"error": err})
+            return self._json(200, {"session_id": sid, "cwd": cwd, "started": bool(prompt)})
+        if p.startswith("/api/sessions/") and p.endswith("/send"):
+            sid = p[len("/api/sessions/"):-len("/send")]
+            text = (body.get("text") or "").strip()
+            if not text:
+                return self._json(400, {"error": "empty text"})
+            st, err = start_turn(sid, text)
+            if err:
+                return self._json(409, {"error": err})
+            return self._json(200, {"ok": True})
+        if p.startswith("/api/sessions/") and p.endswith("/stop"):
+            sid = p[len("/api/sessions/"):-len("/stop")]
+            with RUNNING_LOCK:
+                st = RUNNING.get(sid)
+            if not st or not st.get("proc"):
+                return self._json(409, {"error": "not running"})
+            try:
+                st["proc"].terminate()
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+            return self._json(200, {"ok": True})
+        return self._json(404, {"error": "not found"})
+
+    def _sse(self, sid: str):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        import queue as _q
+        q: _q.Queue = _q.Queue()
+        with _SUB_LOCK:
+            _SUBSCRIBERS.setdefault(sid, []).append(q)
+        with EVENTS_LOCK:
+            EVENTS[sid] = []
+        try:
+            last = time.time()
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                    self.wfile.write(("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode())
+                    self.wfile.flush()
+                    last = time.time()
+                except _q.Empty:
+                    if time.time() - last > 15:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last = time.time()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with _SUB_LOCK:
+                try:
+                    _SUBSCRIBERS.get(sid, []).remove(q)
+                except ValueError:
+                    pass
+
+
+def main():
+    global ARGS, TOKEN, WORKSPACES, CLAUDE_BIN
+    ap = argparse.ArgumentParser(description="gopro-bridge — web/phone UI for Claude Code sessions")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8790)
+    ap.add_argument("--token", default=os.environ.get("BRIDGE_TOKEN", ""))
+    ap.add_argument("--workspace", action="append", default=[], help="workspace dir to expose (repeatable; default: current dir)")
+    ap.add_argument("--claude", default=os.environ.get("CLAUDE_BIN", "claude"))
+    ap.add_argument("--verbose", action="store_true")
+    ARGS = ap.parse_args()
+    TOKEN = ARGS.token.strip()
+    WORKSPACES = ARGS.workspace or [os.getcwd()]
+    CLAUDE_BIN = ARGS.claude
+    print(f"[bridge] http://{ARGS.host}:{ARGS.port} workspaces={WORKSPACES} claude={shutil.which(CLAUDE_BIN) or CLAUDE_BIN} token={'yes' if TOKEN else 'none'}", flush=True)
+    srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    srv.daemon_threads = True
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
