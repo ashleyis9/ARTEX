@@ -187,6 +187,18 @@ def find_session_file(sid: str) -> str | None:
     return None
 
 
+def session_rev(sid: str) -> str:
+    """A cheap change-detector for a session transcript (mtime+size)."""
+    p = find_session_file(sid)
+    if not p:
+        return ""
+    try:
+        st = os.stat(p)
+        return f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    except Exception:
+        return ""
+
+
 def live_session(sid: str) -> dict | None:
     """Check ~/.claude/sessions/<pid>.json for a live interactive process of this session."""
     try:
@@ -689,6 +701,7 @@ async function showSession(sid){
       msgs.appendChild(m);
     }
     scrollBottom();
+    histRev = d.rev || '';
     if(d.running){ setBusy(true); listen(sid); }
     listenHistory(sid);
   }catch(e){ $('#msgs').innerHTML = `<div class="badge err">${esc(e.message)}</div>`; }
@@ -712,7 +725,7 @@ function listen(sid){
       if(txt) addAssistantBubble(txt);
       else if(d.error) addAssistantBubble('⚠ ' + d.error);
       liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
-      setBusy(false);
+      setBusy(false); histRev=''; syncHistory(view.sid);
     }
   };
   es.onerror = () => {
@@ -727,7 +740,7 @@ function listen(sid){
           if(txt) addAssistantBubble(txt);
           else if(st.error) addAssistantBubble('⚠ ' + st.error);
           liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
-          setBusy(false);
+          setBusy(false); histRev=''; syncHistory(view.sid);
         }
       }catch(e){}
     }, 3000);
@@ -749,7 +762,7 @@ function livePoll(){
         if(txt) addAssistantBubble(txt);
         else if(st.error) addAssistantBubble('⚠ ' + st.error);
         liveText=''; liveTools=[]; if(liveEl){ liveEl.remove(); liveEl=null; }
-        setBusy(false);
+        setBusy(false); histRev=''; syncHistory(view.sid);
       }
     }catch(e){}
   }, 4000);
@@ -785,20 +798,37 @@ async function sendMsg(){
   }
 }
 
-let histEs=null;
+let histEs=null, histRev='', histTimer=null;
+async function syncHistory(sid){
+  if(view.name!=='session' || view.sid!==sid) return;
+  try{
+    const d = await api('/api/sessions/'+sid, {q: histRev ? {rev: histRev} : {}});
+    if(d.unchanged) return;
+    histRev = d.rev || '';
+    if(document.visibilityState==='hidden') return;
+    // Another surface (VS Code / another tab / bridge turn) appended to the transcript:
+    // re-render when not actively showing a live local stream, otherwise leave the live bubble alone
+    if(!busy) redrawHistory(d);
+  }catch(e){}
+}
 function listenHistory(sid){
-  if(histEs) histEs.close();
-  // polling refresh: if another surface (VS Code) answered or user wants sync, refetch on visibility
-  document.onvisibilitychange = async () => { if(document.visibilityState==='visible' && view.name==='session' && view.sid===sid && !busy){ const d = await api('/api/sessions/'+sid); redrawHistory(d); } };
+  histRev = '';
+  if(histTimer) clearInterval(histTimer);
+  document.onvisibilitychange = () => { if(document.visibilityState==='visible') syncHistory(sid); };
+  histTimer = setInterval(() => syncHistory(sid), 3000);
+  syncHistory(sid);
 }
 function redrawHistory(d){
-  const msgs=$('#msgs'); if(!msgs) return; msgs.innerHTML='';
+  const msgs=$('#msgs'); if(!msgs) return;
+  // Don't clobber scroll if the user is reading old messages near the top
+  const nearBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 120;
+  msgs.innerHTML='';
   for(const r of d.history){
     const m=document.createElement('div'); m.className='msg '+r.role;
     m.innerHTML = renderParts(r.parts) + (r.ts? `<div class="ts">${esc(fmt(r.ts))}</div>`:'');
     msgs.appendChild(m);
   }
-  scrollBottom();
+  if(nearBottom) scrollBottom();
 }
 
 // boot
@@ -883,6 +913,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "error": st.get("error", "")})
         if p.startswith("/api/sessions/"):
             sid = p[len("/api/sessions/"):]
+            rev = session_rev(sid)
+            want_rev = (parse_qs(u.query).get("rev") or [""])[0]
+            if want_rev and want_rev == rev:
+                with RUNNING_LOCK:
+                    st = RUNNING.get(sid)
+                return self._json(200, {"session_id": sid, "unchanged": True, "rev": rev,
+                                        "running": bool(st and not st["done"])})
             hist, meta = load_history(sid)
             if meta is None:
                 return self._json(404, {"error": "session not found"})
@@ -890,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = RUNNING.get(sid)
             live = live_session(sid)
             return self._json(200, {
-                "session_id": sid, "meta": meta, "history": hist,
+                "session_id": sid, "meta": meta, "history": hist, "rev": rev,
                 "running": bool(st and not st["done"]),
                 "live_process": {"pid": live.get("pid"), "status": live.get("status")} if live else None,
             })
