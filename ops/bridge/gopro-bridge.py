@@ -242,6 +242,54 @@ def live_session_peer(sid: str) -> dict | None:
     return {"pid": pid, "socket": sock, "peer_token": token, "status": ls.get("status") or "idle"}
 
 
+def live_permission_mode(sid: str) -> str:
+    """Best-effort read of the live interactive session's current permission mode.
+    VS Code's Claude Code records permissionMode on every human user turn in the
+    transcript; a bypassPermissions session parks cross-session messages unless the
+    sender asserts its class (field not exposed on the wire), so the bridge falls back
+    to `claude -p --resume` for those sessions."""
+    p = find_session_file(sid)
+    if not p:
+        return ""
+    mode = ""
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"permissionMode"' not in line or '"type":"user"' not in line:
+                    continue
+                try:
+                    j = json.loads(line)
+                except Exception:
+                    continue
+                if j.get("type") != "user" or j.get("isSidechain"):
+                    continue
+                # Ignore tool_result rows: they don't carry the user turn's mode.
+                c = (j.get("message") or {}).get("content")
+                is_text = isinstance(c, str) or (isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in c))
+                if not is_text:
+                    continue
+                pm = (j.get("permissionMode") or "").strip()
+                if pm:
+                    mode = pm
+    except Exception:
+        pass
+    # Fallback: the process command line's startup mode (only if transcript has none).
+    if not mode:
+        try:
+            ls = live_session(sid) or {}
+            pid = ls.get("pid")
+            if pid and os.name == "nt":
+                out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                      f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+                                     capture_output=True, text=True, timeout=5).stdout
+                m = re.search(r"--permission-mode[= ](\S+)", out)
+                if m:
+                    mode = m.group(1)
+        except Exception:
+            pass
+    return mode
+
+
 def pipe_deliver(sock: str, peer_token: str, text: str, sender: str = "gopro-bridge") -> tuple[bool, str]:
     """Deliver a user message into the running interactive Claude Code process via its
     named-pipe inbox. This continues the SAME live session (same in-memory context)
@@ -543,7 +591,7 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
         st = None
         if not new_session:
             peer = live_session_peer(sid)
-            if peer and peer.get("status") != "busy":
+            if peer and peer.get("status") != "busy" and live_permission_mode(sid) != "bypassPermissions":
                 ok, why = pipe_deliver(peer["socket"], peer["peer_token"], prompt)
                 if ok:
                     # A pipe-delivered turn runs inside the VS Code process. We cannot
