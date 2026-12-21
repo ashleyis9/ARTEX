@@ -66,7 +66,8 @@ def log(msg):
 
 
 def _audit(kind, **fields):
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": kind, **fields}
+    # callers may pass kind=<scope kind> as a field (approve_scope), so set "kind" last
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **fields, "kind": kind}
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(AUDIT, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -203,7 +204,7 @@ def tick(c: Client, seen: dict):
                               {"kind": kind, "value": val, "reason": "gopro-autopilot auto-approve"})
                     if r is not None:
                         log(f"task {tid}: approved scope {kind}:{val}")
-                        _audit("approve_scope", task=tid, kind=kind, value=val)
+                        _audit("approve_scope", task=tid, scope_kind=kind, value=val)
 
         # 3) escalate ask_operator pauses (dedup by intent id + summary)
         if POLICY["escalate_ask_operator"]:
