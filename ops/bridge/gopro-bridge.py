@@ -643,7 +643,7 @@ def _deliver_when_idle(sid: str, st: dict, prompt: str):
                 _emit(sid, {"kind": "init", "model": "", "session_id": sid, "via": "pipe"})
                 _watch_pipe_turn(sid, st, peer)
                 return
-        time.sleep(1.5)
+        time.sleep(0.7)
     else:
         st["error"] = "timed out waiting for the live session to become idle"
     if not st.get("error"):
@@ -656,21 +656,75 @@ def _deliver_when_idle(sid: str, st: dict, prompt: str):
             RUNNING.pop(sid, None)
 
 
+def _read_new_transcript(path: str, offset: int):
+    """Read whole lines appended to the transcript after `offset` and return
+    (new_offset, events) where events are ("text", str) / ("tool", {name,input})
+    extracted from non-sidechain assistant rows."""
+    events = []
+    if not path:
+        return offset, events
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        return offset, events
+    if size <= offset:
+        return offset, events
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read(size - offset)
+    except Exception:
+        return offset, events
+    nl = data.rfind(b"\n")
+    if nl < 0:
+        return offset, events  # partial line; wait for the next read
+    new_off = offset + nl + 1
+    chunk = data[: nl + 1].decode("utf-8", "replace")
+    for line in chunk.splitlines():
+        if 'assistant' not in line:
+            continue
+        try:
+            j = json.loads(line)
+        except Exception:
+            continue
+        if j.get("type") != "assistant" or j.get("isSidechain"):
+            continue
+        for b in (j.get("message") or {}).get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and b.get("text"):
+                events.append(("text", b["text"]))
+            elif b.get("type") == "tool_use":
+                events.append(("tool", {"name": b.get("name"), "input": b.get("input")}))
+    return new_off, events
+
+
 def _watch_pipe_turn(sid: str, st: dict, peer: dict):
     """Poll the live session's status/transcript while a pipe-delivered turn runs.
-    Emit 'done' when the VS Code process goes idle and has appended to the transcript."""
+    Pseudo-streams newly appended assistant text/tool rows to the phone as SSE
+    events, and emits 'done' when the VS Code process goes idle again."""
     start_rev = session_rev(sid)
-    start_size = 0
     path = find_session_file(sid)
+    pos = 0
     try:
-        start_size = os.path.getsize(path) if path else 0
+        pos = os.path.getsize(path) if path else 0
     except Exception:
         pass
+    start_size = pos
     status_seen_busy = False
     last_rev = start_rev
     deadline = time.time() + (ARGS.pipe_turn_timeout if ARGS else 1800)
     while time.time() < deadline:
-        time.sleep(1.0)
+        time.sleep(0.5)
+        # pseudo-stream: forward any new assistant rows to the phone live bubble
+        if path:
+            pos, evs = _read_new_transcript(path, pos)
+            for kind, payload in evs:
+                if kind == "text":
+                    st["text"] += payload
+                    _emit(sid, {"kind": "partial", "text": payload})
+                elif kind == "tool":
+                    _emit(sid, {"kind": "tool", "name": payload.get("name"), "input": payload.get("input")})
         ls = live_session(sid) or {}
         status = ls.get("status") or ""
         if status == "busy":
@@ -686,8 +740,17 @@ def _watch_pipe_turn(sid: str, st: dict, peer: dict):
         except Exception:
             pass
         if (status_seen_busy and status != "busy") or (status != "busy" and grew and time.time() - st["started"] > 6):
+            # drain any final rows the idle writer flushed after our last read
+            if path:
+                pos, evs = _read_new_transcript(path, pos)
+                for kind, payload in evs:
+                    if kind == "text":
+                        st["text"] += payload
+                        _emit(sid, {"kind": "partial", "text": payload})
+                    elif kind == "tool":
+                        _emit(sid, {"kind": "tool", "name": payload.get("name"), "input": payload.get("input")})
             # give the idle writer a moment to flush its final transcript rows
-            time.sleep(1.5)
+            time.sleep(0.8)
             st["done"] = True
             st["ended"] = time.time()
             st["result"] = ""
@@ -980,7 +1043,7 @@ function livePoll(){
         setBusy(false); histRev=''; syncHistory(view.sid);
       }
     }catch(e){}
-  }, 4000);
+  }, 1500);
 }
 function updateLive(){
   const msgs=$('#msgs'); if(!msgs) return;
@@ -1035,7 +1098,7 @@ function listenHistory(sid){
   histRev = '';
   if(histTimer) clearInterval(histTimer);
   document.onvisibilitychange = () => { if(document.visibilityState==='visible') syncHistory(sid); };
-  histTimer = setInterval(() => syncHistory(sid), 3000);
+  histTimer = setInterval(() => syncHistory(sid), 1200);
   syncHistory(sid);
 }
 function redrawHistory(d){
