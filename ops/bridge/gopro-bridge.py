@@ -703,6 +703,7 @@ async function showSession(sid){
     scrollBottom();
     histRev = d.rev || '';
     if(d.running){ setBusy(true); listen(sid); }
+    else if(d.live_process && d.live_process.status === 'busy'){ $('#status').innerHTML = '<span class="spin"></span> VS Code 回答中'; }
     listenHistory(sid);
   }catch(e){ $('#msgs').innerHTML = `<div class="badge err">${esc(e.message)}</div>`; }
 }
@@ -803,8 +804,13 @@ async function syncHistory(sid){
   if(view.name!=='session' || view.sid!==sid) return;
   try{
     const d = await api('/api/sessions/'+sid, {q: histRev ? {rev: histRev} : {}});
-    if(d.unchanged) return;
+    if(d.unchanged){
+      // cheap status refresh: mirror VS Code's live busy state in the header
+      if(!busy){ const st=$('#status'); if(st) st.innerHTML = d.live_busy ? '<span class="spin"></span> VS Code 回答中' : ''; }
+      return;
+    }
     histRev = d.rev || '';
+    if(!busy){ const st=$('#status'); if(st) st.innerHTML = d.live_busy ? '<span class="spin"></span> VS Code 回答中' : ''; }
     if(document.visibilityState==='hidden') return;
     // Another surface (VS Code / another tab / bridge turn) appended to the transcript:
     // re-render when not actively showing a live local stream, otherwise leave the live bubble alone
@@ -915,11 +921,13 @@ class Handler(BaseHTTPRequestHandler):
             sid = p[len("/api/sessions/"):]
             rev = session_rev(sid)
             want_rev = (parse_qs(u.query).get("rev") or [""])[0]
+            live0 = live_session(sid)
+            live_busy0 = bool(live0 and live0.get("status") == "busy")
             if want_rev and want_rev == rev:
                 with RUNNING_LOCK:
                     st = RUNNING.get(sid)
                 return self._json(200, {"session_id": sid, "unchanged": True, "rev": rev,
-                                        "running": bool(st and not st["done"])})
+                                        "running": bool(st and not st["done"]), "live_busy": live_busy0})
             hist, meta = load_history(sid)
             if meta is None:
                 return self._json(404, {"error": "session not found"})
@@ -929,6 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "session_id": sid, "meta": meta, "history": hist, "rev": rev,
                 "running": bool(st and not st["done"]),
+                "live_busy": bool(live and live.get("status") == "busy"),
                 "live_process": {"pid": live.get("pid"), "status": live.get("status")} if live else None,
             })
         if p == "/api/stream":
