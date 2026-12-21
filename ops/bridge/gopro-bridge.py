@@ -48,6 +48,7 @@ HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
+UPLOADS_DIR = os.path.join(CLAUDE_DIR, "bridge-uploads")
 
 # ---------------------------------------------------------------- config
 ARGS = None
@@ -394,6 +395,54 @@ def resolve_cwd_for_session(sid: str) -> str:
     return WORKSPACES[0] if WORKSPACES else os.getcwd()
 
 
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\-一-鿿()\[\] ]+")
+
+
+def safe_filename(name: str) -> str:
+    name = os.path.basename((name or "file").replace("\\", "/"))
+    name = SAFE_NAME_RE.sub("_", name).strip(" ._") or "file"
+    return name[:120]
+
+
+def save_upload(sid: str, filename: str, data: bytes) -> str:
+    """Save a raw upload under ~/.claude/bridge-uploads/<sid>/ and return its abs path."""
+    sid = re.sub(r"[^a-zA-Z0-9-]", "", sid) or "misc"
+    d = os.path.join(UPLOADS_DIR, sid)
+    os.makedirs(d, exist_ok=True)
+    base = safe_filename(filename)
+    stem, ext = os.path.splitext(base)
+    target = os.path.join(d, base)
+    n = 1
+    while os.path.exists(target):
+        target = os.path.join(d, f"{stem}-{n}{ext}")
+        n += 1
+    with open(target, "wb") as f:
+        f.write(data)
+    return os.path.abspath(target)
+
+
+def compose_prompt(text: str, files: list[str]) -> str:
+    """Append uploaded-file references to the user prompt so Claude can Read them."""
+    text = (text or "").strip()
+    if not files:
+        return text
+    lines = ["\U0001F4CE " + fp for fp in files if fp]
+    refs = "\n".join(lines)
+    tag = "[用户上传的文件，已保存在本机，可用 Read/Bash 直接打开]"
+    if text:
+        return text + "\n\n" + tag + "\n" + refs
+    return tag + "\n" + refs
+
+
+def is_under_uploads(path: str) -> bool:
+    try:
+        rp = os.path.realpath(path)
+        base = os.path.realpath(UPLOADS_DIR)
+        return rp.startswith(base + os.sep)
+    except Exception:
+        return False
+
+
 def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | None = None,
                effort: str | None = None, cwd: str | None = None):
     with RUNNING_LOCK:
@@ -437,8 +486,18 @@ main{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:
 .msg details pre{white-space:pre-wrap;margin:4px 0 0;max-height:220px;overflow:auto;background:var(--panel2);padding:6px;border-radius:8px}
 .msg.assistant .live{opacity:.75;font-size:12px;color:var(--mut);margin-top:4px}
 .tool{font-size:12px;color:var(--mut);margin-top:4px}
-.composer{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line)}
+.composer-wrap{background:var(--panel);border-top:1px solid var(--line);padding:0 12px calc(10px + env(safe-area-inset-bottom))}
+.attachments{display:flex;gap:6px;flex-wrap:wrap;padding:8px 0 0}
+.att{display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:4px 8px;font-size:12px;max-width:100%}
+.att img{width:36px;height:36px;object-fit:cover;border-radius:6px}
+.att .n{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att .x{cursor:pointer;opacity:.7;font-weight:700;padding:0 2px}
+.att .up{opacity:.6}
+.composer{display:flex;gap:8px;padding-top:8px;align-items:flex-end}
 .composer textarea{flex:1;min-height:44px;max-height:160px;resize:vertical;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:10px;font:inherit}
+.msg .img{max-width:min(100%,320px);max-height:320px;border-radius:10px;margin-top:6px;display:block}
+.msg.user .filechip{display:inline-flex;align-items:center;gap:4px;background:rgba(255,255,255,.18);border-radius:8px;padding:2px 8px;margin:2px 4px 2px 0;font-size:12px}
+.iconbtn{display:flex;align-items:center;justify-content:center;width:44px;height:44px;flex:0 0 auto}
 .list{padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px}
 .card .title{font-weight:600;margin-bottom:4px}
@@ -497,8 +556,62 @@ async function newSession(){
 }
 
 let cur = null, es = null, busy = false, liveText = '';
-function addUserBubble(text){
-  const m = document.createElement('div'); m.className='msg user'; m.innerHTML = esc(text);
+// pending uploads for the current session: [{name, path, size, uploading, previewUrl}]
+let pendingFiles = [];
+function fileChipHtml(f, removable){
+  const isImg = /\.(png|jpe?g|gif|webp)$/i.test(f.name||'') || (f.previewUrl && !f.path);
+  const thumb = isImg ? `<img src="${esc(f.previewUrl || ('/api/file?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent(f.path)))}" alt="">` : '';
+  return `<span class="att">${thumb}<span class="n">${esc(f.name||'file')}</span>${f.uploading?'<span class="up">上传中…</span>':''}${removable?`<span class="x" onclick="removePendingFile('${esc(f.path||f.name)}')">✕</span>`:''}</span>`;
+}
+function renderPending(){
+  const el = $('#attachments'); if(!el) return;
+  el.innerHTML = pendingFiles.map(f=>fileChipHtml(f,true)).join('');
+  el.style.display = pendingFiles.length ? 'flex' : 'none';
+}
+function removePendingFile(key){
+  pendingFiles = pendingFiles.filter(f => (f.path||f.name) !== key);
+  renderPending();
+}
+async function uploadFile(file){
+  const tmp = {name: file.name || 'file', uploading: true, previewUrl: URL.createObjectURL(file), size: file.size};
+  pendingFiles.push(tmp); renderPending();
+  try{
+    const r = await fetch(q('/api/upload', {sid: view.sid || 'new', name: tmp.name}), {method:'POST', headers:{'X-Bridge-Token': TOKEN, 'Content-Type':'application/octet-stream'}, body: file});
+    if(!r.ok) throw new Error((await r.text()).slice(0,200));
+    const d = await r.json();
+    tmp.path = d.path; tmp.name = d.name; tmp.size = d.size; tmp.uploading = false;
+  }catch(e){
+    pendingFiles = pendingFiles.filter(f=>f!==tmp);
+    toast('上传失败: ' + e.message);
+  }
+  renderPending();
+}
+async function onPickFiles(input){
+  const files = Array.from(input.files || []); input.value='';
+  for(const f of files) await uploadFile(f);
+}
+function onPasteFiles(e){
+  const fs = Array.from(e.clipboardData?.files || []);
+  if(!fs.length) return;
+  e.preventDefault();
+  for(const f of fs) uploadFile(f);
+}
+function clearPending(){
+  for(const f of pendingFiles){ if(f.previewUrl) try{URL.revokeObjectURL(f.previewUrl)}catch(e){} }
+  pendingFiles = []; renderPending();
+}
+function addUserBubble(text, files){
+  const m = document.createElement('div'); m.className='msg user';
+  let h = '';
+  if(files && files.length){
+    h += files.map(f=>{
+      const isImg = /\.(png|jpe?g|gif|webp)$/i.test(f.name||'');
+      const src = '/api/file?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent(f.path||'');
+      return isImg ? `<img class="img" src="${esc(src)}" alt="${esc(f.name||'')}">` : `<span class="filechip">📎 ${esc(f.name||'file')}</span>`;
+    }).join('');
+  }
+  if(text) h += (h ? '<div style="margin-top:6px">' : '') + esc(text) + (h ? '</div>' : '');
+  m.innerHTML = h;
   $('#msgs').appendChild(m); scrollBottom();
 }
 function addAssistantBubble(text, extra=''){
@@ -509,7 +622,12 @@ function addAssistantBubble(text, extra=''){
 function renderParts(parts){
   let h = '';
   for(const p of parts){
-    if(p.type==='text') h += esc(p.text);
+    if(p.type==='text'){
+      let t = esc(p.text);
+      // highlight uploaded file paths and render images
+      t = t.replace(/(\/api\/file\?token=[^\s"<]+)/g, '$1');
+      h += t;
+    }
     else if(p.type==='thinking') h += `<details><summary>thinking</summary><pre>${esc(p.text)}</pre></details>`;
     else if(p.type==='tool_use') h += `<div class="tool">🛠 ${esc(p.name||'')} <code>${esc(JSON.stringify(p.input??null).slice(0,300))}</code></div>`;
     else if(p.type==='tool_result') h += `<details${p.is_error?' open':''}><summary>${p.is_error?'工具错误':'工具结果'}</summary><pre>${esc(p.text||'')}</pre></details>`;
@@ -522,10 +640,24 @@ async function showSession(sid){
   view = {name:'session', sid};
   if(es){ es.close(); es=null; }
   const app = $('#app');
+  pendingFiles = [];
   app.innerHTML = `<header><button onclick="showList()">←</button><div class="t" id="stitle">…</div><span id="status" class="pill"></span></header>
    <main id="msgs"></main>
-   <div class="composer"><textarea id="input" rows="1" placeholder="输入消息…"></textarea><button class="pri" id="send" onclick="sendMsg()">发送</button></div>`;
+   <div class="composer-wrap">
+     <div class="attachments" id="attachments" style="display:none"></div>
+     <div class="composer">
+       <input type="file" id="fileInput" multiple hidden onchange="onPickFiles(this)">
+       <button class="iconbtn" title="上传图片/文件" onclick="document.getElementById('fileInput').click()">📎</button>
+       <textarea id="input" rows="1" placeholder="输入消息…（可粘贴/上传图片和文件）"></textarea>
+       <button class="pri" id="send" onclick="sendMsg()">发送</button>
+     </div>
+   </div>`;
   $('#input').addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); sendMsg(); }});
+  $('#input').addEventListener('paste', onPasteFiles);
+  const msgsEl = $('#msgs');
+  msgsEl.addEventListener('dragover', e=>{ e.preventDefault(); });
+  msgsEl.addEventListener('drop', e=>{ const fs = Array.from(e.dataTransfer?.files || []); if(fs.length){ e.preventDefault(); for(const f of fs) uploadFile(f); } });
+  renderPending();
   try{
     const d = await api('/api/sessions/' + sid);
     $('#stitle').textContent = (d.meta && d.meta.title) || sid.slice(0,8);
@@ -574,11 +706,15 @@ function updateLive(){
 
 async function sendMsg(){
   if(busy) return;
-  const inp = $('#input'); const text = inp.value.trim(); if(!text) return;
-  inp.value=''; addUserBubble(text);
+  const inp = $('#input'); const text = inp.value.trim();
+  if(pendingFiles.some(f=>f.uploading)){ toast('文件还在上传，请稍候…'); return; }
+  const files = pendingFiles.filter(f=>f.path).map(f=>({path:f.path, name:f.name, size:f.size, previewUrl:f.previewUrl}));
+  if(!text && !files.length) return;
+  inp.value=''; addUserBubble(text, files);
+  pendingFiles = []; renderPending();
   setBusy(true); liveText=''; liveTools=[];
   try{
-    await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text})});
+    await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text, files: files.map(f=>f.path)})});
     listen(view.sid);
   }catch(e){ setBusy(false); addAssistantBubble('⚠ ' + e.message); }
 }
@@ -592,7 +728,9 @@ function listenHistory(sid){
 function redrawHistory(d){
   const msgs=$('#msgs'); if(!msgs) return; msgs.innerHTML='';
   for(const r of d.history){
-    const m=document.createElement('div'); m.className='msg '+r.role; m.innerHTML=renderParts(r.parts); msgs.appendChild(m);
+    const m=document.createElement('div'); m.className='msg '+r.role;
+    m.innerHTML = renderParts(r.parts) + (r.ts? `<div class="ts">${esc(fmt(r.ts))}</div>`:'');
+    msgs.appendChild(m);
   }
   scrollBottom();
 }
@@ -695,6 +833,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._sse(sid)
         if p == "/api/health":
             return self._json(200, {"ok": True, "workspaces": WORKSPACES, "claude": shutil.which(CLAUDE_BIN) or CLAUDE_BIN})
+        if p == "/api/file":
+            fp = (parse_qs(u.query).get("path") or [""])[0]
+            if not fp or not is_under_uploads(fp) or not os.path.isfile(fp):
+                return self._json(404, {"error": "file not found"})
+            ext = os.path.splitext(fp)[1].lower()
+            ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                     ".webp": "image/webp", ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8"}.get(ext, "application/octet-stream")
+            with open(fp, "rb") as f:
+                return self._text(200, f.read(), ctype)
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -702,6 +849,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "unauthorized"})
         u = urlparse(self.path)
         p = u.path
+        if p == "/api/upload":
+            qs = parse_qs(u.query)
+            sid = (qs.get("sid") or [""])[0]
+            name = (qs.get("name") or ["file"])[0]
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return self._json(400, {"error": "empty upload"})
+            if n > 512 * 1024 * 1024:
+                return self._json(413, {"error": "file too large (max 512 MiB)"})
+            data = self.rfile.read(n)
+            try:
+                fp = save_upload(sid, name, data)
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+            return self._json(200, {"path": fp, "name": os.path.basename(fp), "size": len(data)})
         body = self._body()
         if p == "/api/sessions/new":
             cwd = (body.get("cwd") or "").strip() or (WORKSPACES[0] if WORKSPACES else os.getcwd())
@@ -711,7 +873,8 @@ class Handler(BaseHTTPRequestHandler):
             title = (body.get("title") or "").strip()
             # create the session lazily: seed a first prompt that forges the title
             first = title or "新会话"
-            prompt = body.get("text") or ""
+            files = [f for f in (body.get("files") or []) if isinstance(f, str) and f]
+            prompt = compose_prompt(body.get("text") or "", files)
             if prompt:
                 st, err = start_turn(sid, prompt, new_session=True, cwd=cwd)
                 if err:
@@ -720,9 +883,11 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/sessions/") and p.endswith("/send"):
             sid = p[len("/api/sessions/"):-len("/send")]
             text = (body.get("text") or "").strip()
-            if not text:
+            files = [f for f in (body.get("files") or []) if isinstance(f, str) and f]
+            if not text and not files:
                 return self._json(400, {"error": "empty text"})
-            st, err = start_turn(sid, text)
+            prompt = compose_prompt(text, files)
+            st, err = start_turn(sid, prompt)
             if err:
                 return self._json(409, {"error": err})
             return self._json(200, {"ok": True})
