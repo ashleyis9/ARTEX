@@ -591,15 +591,22 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
         st = None
         if not new_session:
             peer = live_session_peer(sid)
-            if peer and peer.get("status") != "busy" and live_permission_mode(sid) != "bypassPermissions":
+            if peer and live_permission_mode(sid) != "bypassPermissions":
+                # A pipe-delivered turn runs inside the VS Code process. We cannot
+                # stream its stdout here; watch the transcript mtime for the answer
+                # and signal completion so the phone UI can refresh its history.
+                st = {"started": time.time(), "proc": None, "text": "", "result": "", "error": "",
+                      "done": False, "session_id": sid, "cost": None, "usage": None, "model": "",
+                      "tools": [], "turns": 0, "via": "pipe", "pipe_peer": peer}
+                if peer.get("status") == "busy":
+                    # VS Code is mid-turn: queue the message and inject it as soon as
+                    # the live session goes idle (never spawn a second claude process).
+                    RUNNING[sid] = st
+                    _emit(sid, {"kind": "init", "model": "", "session_id": sid, "via": "pipe", "queued": True})
+                    threading.Thread(target=_deliver_when_idle, args=(sid, st, prompt), daemon=True).start()
+                    return st, None
                 ok, why = pipe_deliver(peer["socket"], peer["peer_token"], prompt)
                 if ok:
-                    # A pipe-delivered turn runs inside the VS Code process. We cannot
-                    # stream its stdout here; watch the transcript mtime for the answer
-                    # and signal completion so the phone UI can refresh its history.
-                    st = {"started": time.time(), "proc": None, "text": "", "result": "", "error": "",
-                          "done": False, "session_id": sid, "cost": None, "usage": None, "model": "",
-                          "tools": [], "turns": 0, "via": "pipe", "pipe_peer": peer}
                     RUNNING[sid] = st
                     _emit(sid, {"kind": "init", "model": "", "session_id": sid, "via": "pipe"})
                     threading.Thread(target=_watch_pipe_turn, args=(sid, st, peer), daemon=True).start()
@@ -611,6 +618,42 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
         st = _spawn_claude(sid, prompt, new_session, wd, model, effort)
         RUNNING[sid] = st
     return st, None
+
+
+def _deliver_when_idle(sid: str, st: dict, prompt: str):
+    """Wait for the live interactive session to become idle, then inject the queued
+    prompt through its inbox pipe and watch the turn to completion."""
+    deadline = time.time() + (ARGS.pipe_turn_timeout if ARGS else 3600)
+    while time.time() < deadline:
+        peer = live_session_peer(sid)
+        if not peer:
+            st["error"] = "live session ended while the message was queued"
+            break
+        if live_permission_mode(sid) == "bypassPermissions":
+            # mode switched to bypass while queued: fall back to a resumed process
+            wd = resolve_cwd_for_session(sid)
+            child = _spawn_claude(sid, prompt, False, wd, None, None)
+            with RUNNING_LOCK:
+                RUNNING[sid] = child
+            return
+        if peer.get("status") != "busy":
+            ok, why = pipe_deliver(peer["socket"], peer["peer_token"], prompt)
+            if ok:
+                st["started"] = time.time()
+                _emit(sid, {"kind": "init", "model": "", "session_id": sid, "via": "pipe"})
+                _watch_pipe_turn(sid, st, peer)
+                return
+        time.sleep(1.5)
+    else:
+        st["error"] = "timed out waiting for the live session to become idle"
+    if not st.get("error"):
+        st["error"] = "pipe delivery failed"
+    st["done"] = True
+    st["ended"] = time.time()
+    _emit(sid, {"kind": "done", "result": "", "error": st["error"], "via": "pipe"})
+    with RUNNING_LOCK:
+        if RUNNING.get(sid) is st:
+            RUNNING.pop(sid, None)
 
 
 def _watch_pipe_turn(sid: str, st: dict, peer: dict):
