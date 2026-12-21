@@ -440,6 +440,50 @@ def suggest_next_prompt(sid: str, typed: str = "") -> str:
     return out
 
 
+_MODELS_CACHE: dict = {"at": 0.0, "models": []}
+
+# Models offered in the phone picker. Order matters: first is the default.
+PICKER_MODELS = [
+    {"id": "skyline/deepseek-v4.1-flash-abliterated", "label": "deepseek-v4.1-flash-abliterated"},
+    {"id": "OpenRouter/deepseek/deepseek-v4.1-flash-1214", "label": "deepseek-v4.1-flash-1214"},
+    {"id": "skyline/glm-5.3-flash-abliterated", "label": "glm-5.3-flash-abliterated"},
+    {"id": "skyline/gpt-6.1-sol", "label": "gpt-6.1-sol"},
+    {"id": "skyline/gpt-6-astra[1m]", "label": "gpt-6-astra[1m]"},
+]
+EFFORT_LEVELS = ["low", "medium", "high", "max"]
+
+
+def list_gateway_models() -> list:
+    """Models the local gateway (CCR) actually serves; falls back to the static picker list."""
+    now = time.time()
+    if _MODELS_CACHE["models"] and now - _MODELS_CACHE["at"] < 300:
+        return _MODELS_CACHE["models"]
+    out = []
+    try:
+        token = _ccr_token()
+        base = _gateway_url()
+        req = urllib.request.Request(base + "/v1/models", headers={
+            "x-api-key": token, "authorization": "Bearer " + token,
+            "User-Agent": "claude-cli/2.1.348 (external, cli)"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=6) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        served = {m.get("id") for m in (j.get("data") or []) if isinstance(m, dict)}
+        for pm in PICKER_MODELS:
+            if not served or pm["id"] in served:
+                out.append(pm)
+        # include extra served models (deepseek only kept to avoid noise)
+        for sid_ in sorted(served):
+            if sid_ not in {pm["id"] for pm in out} and "deepseek" in sid_.lower():
+                out.append({"id": sid_, "label": sid_.split("/")[-1]})
+    except Exception:
+        out = list(PICKER_MODELS)
+    if not out:
+        out = list(PICKER_MODELS)
+    _MODELS_CACHE.update(at=now, models=out)
+    return out
+
+
 _SUGGEST_CACHE: dict = {}
 
 
@@ -710,6 +754,11 @@ def start_turn(sid: str, prompt: str, new_session: bool = False, model: str | No
         st = None
         if not new_session:
             peer = live_session_peer(sid)
+            # A per-turn model/effort override cannot be applied to the live process
+            # (the pipe inbox ignores those fields), so honour it with a resumed
+            # claude process; the plain default path stays on the live session.
+            if peer and (model or effort):
+                peer = None
             if peer and live_permission_mode(sid) != "bypassPermissions":
                 # A pipe-delivered turn runs inside the VS Code process. We cannot
                 # stream its stdout here; watch the transcript mtime for the answer
@@ -922,6 +971,9 @@ main{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:
 .att .n{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .att .x{cursor:pointer;opacity:.7;font-weight:700;padding:0 2px}
 .att .up{opacity:.6}
+.opts{display:flex;gap:8px;align-items:center;padding:2px 4px 0;font-size:12px;color:var(--mut);flex-wrap:wrap}
+.opt{display:inline-flex;align-items:center;gap:4px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--fg)}
+.opt b{font-weight:500}
 .ghost{display:none;align-items:center;gap:8px;margin-top:8px;padding:2px 4px;color:var(--mut);font-size:15px;font-style:italic;cursor:pointer;user-select:none}
 .ghost .gtext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ghost .key{flex:0 0 auto;font-style:normal;font-size:12px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut);background:var(--panel2)}
@@ -1084,6 +1136,10 @@ async function showSession(sid){
        <textarea id="input" rows="1" placeholder="输入消息…（可粘贴/上传图片和文件）"></textarea>
        <button class="pri" id="send" onclick="sendMsg()">发送</button>
      </div>
+     <div class="opts" id="opts">
+       <span class="opt" id="optModel" title="切换模型" onclick="cycleModel()"><b id="modelLabel">…</b> ▾</span>
+       <span class="opt" id="optEffort" title="思考强度" onclick="cycleEffort()">思考 <b id="effortLabel">…</b> ▾</span>
+     </div>
    </div>`;
   $('#input').addEventListener('keydown', e=>{
     if(e.key==='Tab' && !e.shiftKey && ghostText){ e.preventDefault(); acceptGhost(); return; }
@@ -1109,6 +1165,7 @@ async function showSession(sid){
     histRev = d.rev || '';
     if(d.running){ setBusy(true); listen(sid); }
     else if(d.live_process && d.live_process.status === 'busy'){ $('#status').innerHTML = '<span class="spin"></span> VS Code 回答中'; }
+    initOpts((d.meta && d.meta.model) || '');
     listenHistory(sid);
   }catch(e){ $('#msgs').innerHTML = `<div class="badge err">${esc(e.message)}</div>`; }
 }
@@ -1218,6 +1275,39 @@ function requestSuggestionSoon(delay=1200){
   setTimeout(()=>{ if(view.name==='session' && !busy && !ghostText && $('#input')) onInputSuggest(); }, delay);
 }
 
+let MODEL='', EFFORT='', MODEL_LIST=[], EFFORTS=['low','medium','high','max'];
+function optKey(){ return 'bridge:opts:' + (view.sid||''); }
+function loadOpts(){
+  try{ const o=JSON.parse(localStorage.getItem(optKey())||'{}'); MODEL=o.model||''; EFFORT=o.effort||''; }catch(e){}
+}
+function saveOpts(){ try{ localStorage.setItem(optKey(), JSON.stringify({model:MODEL, effort:EFFORT})); }catch(e){} }
+function renderOpts(liveModel){
+  const ml=$('#modelLabel'), el=$('#effortLabel');
+  if(ml){ const cur = MODEL || liveModel || ''; ml.textContent = cur ? (cur.split('/').pop()) : '默认模型'; }
+  if(el) el.textContent = EFFORT || '默认';
+}
+async function initOpts(liveModel){
+  loadOpts(); renderOpts(liveModel);
+  try{ const d = await api('/api/models'); if(d && d.models && d.models.length) MODEL_LIST = d.models; }catch(e){}
+  if(!MODEL_LIST.length) MODEL_LIST = [{id:'skyline/deepseek-v4.1-flash-abliterated', label:'deepseek-v4.1-flash-abliterated'}];
+}
+function cycleModel(){
+  if(!MODEL_LIST.length) return;
+  const cur = MODEL || (MODEL_LIST[0] && MODEL_LIST[0].id) || '';
+  const idx = MODEL_LIST.findIndex(m=>m.id===cur);
+  const next = MODEL_LIST[(idx+1) % MODEL_LIST.length];
+  if(next && next.id === MODEL_LIST[0].id) MODEL=''; else MODEL = next ? next.id : '';
+  saveOpts(); renderOpts(); hideGhost(); onInputSuggest();
+  toast('模型: ' + (MODEL ? MODEL.split('/').pop() : '默认'));
+}
+function cycleEffort(){
+  const opts = ['', ...EFFORTS];
+  const i = opts.indexOf(EFFORT);
+  EFFORT = opts[(i+1) % opts.length];
+  saveOpts(); renderOpts(); hideGhost(); onInputSuggest();
+  toast('思考强度: ' + (EFFORT || '默认'));
+}
+
 async function sendMsg(){
   if(busy) return;
   const inp = $('#input'); const text = inp.value.trim();
@@ -1228,7 +1318,10 @@ async function sendMsg(){
   pendingFiles = []; renderPending();
   setBusy(true); liveText=''; liveTools=[];
   try{
-    await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text, files: files.map(f=>f.path)})});
+    const payload = {text, files: files.map(f=>f.path)};
+    if(MODEL) payload.model = MODEL;
+    if(EFFORT) payload.effort = EFFORT;
+    await api('/api/sessions/' + view.sid + '/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
     listen(view.sid);
   }catch(e){
     setBusy(false);
@@ -1351,6 +1444,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/sessions":
             return self._json(200, {"sessions": list_sessions(), "workspaces": WORKSPACES})
+        if p == "/api/models":
+            return self._json(200, {"models": list_gateway_models()})
         if p == "/api/suggest":
             sid = (parse_qs(u.query).get("sid") or [""])[0]
             txt = (parse_qs(u.query).get("text") or [""])[0]
@@ -1446,7 +1541,7 @@ class Handler(BaseHTTPRequestHandler):
             if not text and not files:
                 return self._json(400, {"error": "empty text"})
             prompt = compose_prompt(text, files)
-            st, err = start_turn(sid, prompt)
+            st, err = start_turn(sid, prompt, model=body.get("model") or None, effort=body.get("effort") or None)
             if err:
                 return self._json(409, {"error": err})
             return self._json(200, {"ok": True})
