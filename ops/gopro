@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""gopro — operator CLI for a GO PRO (ARTEX merged) instance.
+
+Stdlib only (Python 3.8+), so the same file runs on the VPS and on a laptop
+(macOS/Linux). Config resolution:
+
+  env:    GOPRO_URL, GOPRO_USER, GOPRO_PASSWORD, GOPRO_TASK
+  file:   ~/.gopro/config.json  {"url": "http://...:18088", "username": "GO PRO", "password": "..."}
+  token:  cached in ~/.gopro/token.json (auto re-login when expired / 401)
+  state:  ~/.gopro/tasks.json   local task registry (label, resources, cursors)
+
+Exit codes for `wait`: 0 terminal, 10 needs attention (ask_operator / paused),
+11 stalled, 12 wait timeout.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.environ.get("GOPRO_STATE_DIR", os.path.join(HOME, ".gopro"))
+CONFIG_PATH = os.path.join(STATE_DIR, "config.json")
+TOKEN_PATH = os.path.join(STATE_DIR, "token.json")
+TASKS_PATH = os.path.join(STATE_DIR, "tasks.json")
+
+TERMINAL = {"done", "failed", "timeout", "cancelled", "archived"}
+
+
+# ---------------------------------------------------------------- config/io
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _save_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def cfg():
+    c = _load_json(CONFIG_PATH, {})
+    url = (os.environ.get("GOPRO_URL") or c.get("url") or "").strip().rstrip("/")
+    user = os.environ.get("GOPRO_USER") or c.get("username") or "GO PRO"
+    pw = os.environ.get("GOPRO_PASSWORD") or c.get("password") or ""
+    if not url:
+        die("GOPRO_URL is not set (env GOPRO_URL or ~/.gopro/config.json {\"url\": ...})")
+    return url, user, pw
+
+
+def die(msg, code=1):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def jdumps(x):
+    return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------- http/auth
+class APIError(Exception):
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+        super().__init__(f"HTTP {status}: {body[:300]}")
+
+
+def _raw(method, path, body=None, token=None, query=None, timeout=60):
+    url, _, _ = cfg()
+    if query:
+        q = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        if q:
+            path += ("&" if "?" in path else "?") + q
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                return json.loads(raw) if raw else {}
+            except Exception:
+                return {"raw": raw}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        raise APIError(e.code, raw)
+
+
+def _decode_exp(tok):
+    try:
+        p = tok.split(".")[1]
+        p += "=" * (-len(p) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(p)).get("exp", 0))
+    except Exception:
+        return 0
+
+
+def login(force=False):
+    url, user, pw = cfg()
+    t = _load_json(TOKEN_PATH, {})
+    if not force and t.get("url") == url and t.get("token") and t.get("exp", 0) > time.time() + 60:
+        return t["token"]
+    if not pw:
+        die("GOPRO_PASSWORD is not set (or ~/.gopro/config.json password)")
+    res = _raw("POST", "/api/auth/login", {"username": user, "password": pw}, timeout=30)
+    tok = res.get("token")
+    if not tok:
+        die("login failed: " + jdumps(res))
+    _save_json(TOKEN_PATH, {"url": url, "token": tok, "exp": _decode_exp(tok)})
+    return tok
+
+
+def api(method, path, body=None, query=None, timeout=60):
+    tok = login()
+    try:
+        return _raw(method, path, body, tok, query, timeout)
+    except APIError as e:
+        if e.status in (401, 403):
+            tok = login(force=True)
+            try:
+                return _raw(method, path, body, tok, query, timeout)
+            except APIError as e2:
+                die(str(e2))
+        if e.body and e.body.strip().startswith("{"):
+            try:
+                j = json.loads(e.body)
+                if j.get("error"):
+                    die(f"HTTP {e.status}: {j['error']}")
+            except ValueError:
+                pass
+        die(str(e))
+
+
+# ---------------------------------------------------------------- registry
+def registry():
+    return _load_json(TASKS_PATH, {})
+
+
+def reg_save(r):
+    _save_json(TASKS_PATH, r)
+
+
+def resolve_task(arg, allow_current=True):
+    r = registry()
+    arg = (arg or "").strip()
+    if not arg:
+        arg = os.environ.get("GOPRO_TASK") or r.get("_current") or ""
+    if not arg:
+        die("no task id given (pass one, or set GOPRO_TASK, or run `gopro use <id>`)")
+    arg = arg.lstrip("#")
+    if arg in r and not arg.startswith("_"):
+        return arg
+    for tid, meta in r.items():
+        if tid.startswith("_"):
+            continue
+        if arg and arg.lower() in (meta.get("label") or "").lower():
+            return tid
+    if arg.isdigit():
+        return arg
+    die(f"unknown task {arg!r}; run `gopro tasks`")
+
+
+def task_meta(tid):
+    r = registry()
+    m = r.get(tid, {})
+    return m if isinstance(m, dict) else {}
+
+
+# ---------------------------------------------------------------- helpers
+def task_detail(tid):
+    return api("GET", f"/api/tasks/{tid}")
+
+
+def task_status(tid):
+    d = task_detail(tid)
+    return d.get("status", "?")
+
+
+def activity(tid, since=0, limit=500):
+    res = api("GET", "/api/exploration/activity", query={"task": tid, "since": since, "limit": limit})
+    return res.get("items", []), int(res.get("cursor", since) or since)
+
+
+def pending_list():
+    res = api("GET", "/api/intercept/pending")
+    return res.get("pending", []) or []
+
+
+def scope_list(tid):
+    return api("GET", f"/api/tasks/{tid}/scope")
+
+
+SCOPE_KINDS = {"root_domain", "subdomain", "ip", "cidr", "company"}
+
+
+def scope_pending_rows(tid):
+    res = scope_list(tid)
+    rows = res.get("scope", []) or []
+    out = []
+    for row in rows:
+        if row.get("approved_by_operator"):
+            continue
+        kind = row.get("kind")
+        if kind not in SCOPE_KINDS:
+            continue
+        if kind == "company":
+            val = str(row.get("company_id") or "")
+        elif kind == "ip":
+            val = row.get("net") or row.get("domain") or row.get("value") or ""
+        elif kind == "cidr":
+            val = row.get("net") or row.get("domain") or row.get("value") or ""
+        else:
+            val = row.get("domain") or row.get("value") or ""
+        if val:
+            out.append((kind, val))
+    return out
+
+
+def approve_scope_row(tid, kind, value, reason="gopro-cli auto approve"):
+    return api("POST", f"/api/tasks/{tid}/scope", {"kind": kind, "value": value, "reason": reason})
+
+
+def intents_of(tid):
+    res = api("GET", "/api/exploration/intents", query={"task": tid})
+    if isinstance(res, list):
+        return res
+    return res.get("items", []) or []
+
+
+def intent_by_id(tid, iid):
+    for it in intents_of(tid):
+        if str(it.get("id")) == str(iid):
+            return it
+    return None
+
+
+def parse_intent(it):
+    """Decode an intent's raw payload JSON into {summary, ...}."""
+    try:
+        p = json.loads(it.get("payload") or "{}")
+        if isinstance(p, dict):
+            return p
+    except Exception:
+        pass
+    return {}
+
+
+def ask_operator_questions(tid, since=0):
+    """Find OPERATOR INPUT REQUESTED activities and paused intents waiting on them."""
+    items, _ = activity(tid, since=since, limit=500)
+    asks = []
+    for a in items:
+        s = a.get("summary") or ""
+        if a.get("kind") == "user" and "OPERATOR INPUT REQUESTED:" in s:
+            iid = a.get("intent_id")
+            if iid:
+                asks.append({"seq": a.get("seq"), "ts": a.get("ts"), "intent_id": str(iid), "text": s})
+    if not asks:
+        return []
+    # Only report asks whose intent is still paused (i.e. not yet answered/resumed).
+    paused = {}
+    for it in intents_of(tid):
+        paused[str(it.get("id"))] = it.get("state")
+    out = []
+    seen = set()
+    for a in reversed(asks):  # newest first
+        iid = a["intent_id"]
+        if iid in seen:
+            continue
+        seen.add(iid)
+        if paused.get(iid) == "paused":
+            out.append(a)
+    return out
+
+
+def compact_receipt(tid, full=False, advance=True):
+    d = task_detail(tid)
+    meta = task_meta(tid)
+    cursor = int(meta.get("cursor", 0) or 0)
+    items, new_cursor = activity(tid, since=cursor, limit=500 if not full else 1000)
+    try:
+        out = api("GET", f"/api/tasks/{tid}/outcome")
+    except SystemExit:
+        out = {}
+    try:
+        sc = scope_list(tid)
+    except SystemExit:
+        sc = {}
+    try:
+        eg = api("GET", f"/api/tasks/{tid}/egress")
+    except SystemExit:
+        eg = {}
+    pend = [p for p in pending_list() if str(p.get("task_id") or "") == str(tid)]
+    asks = ask_operator_questions(tid, since=max(0, new_cursor - 200))
+
+    lines = []
+    label = meta.get("label") or d.get("name") or ""
+    lines.append(f"task #{tid}" + (f" [{label}]" if label else ""))
+    lines.append(
+        f"status={d.get('status')} paused={d.get('paused')} queued={d.get('queued')} "
+        f"goals={d.get('goals_met')}/{d.get('goals_total')} in_flight={d.get('in_flight')}"
+    )
+    tok = d.get("tokens") or {}
+    t_tok = (tok.get("total") if isinstance(tok, dict) else None)
+    if t_tok is None and isinstance(tok, dict):
+        t_tok = sum(int(tok.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write") if isinstance(tok.get(k, 0), (int, float)))
+    lines.append(f"tokens={t_tok if t_tok is not None else '?'} pending_approvals={len(pend)}")
+    f = d.get("findings") or {}
+    lines.append(f"findings: critical={f.get('critical',0)} high={f.get('high',0)} medium={f.get('medium',0)} low={f.get('low',0)}")
+    if out and out.get("findings"):
+        of = out["findings"]
+        lines.append(
+            f"outcome: total={of.get('total')} confirmed={of.get('confirmed')} open={of.get('open')} "
+            f"fp={of.get('false_positive')} tool_calls={out.get('tool_calls')} wall_s={out.get('wall_seconds')}"
+        )
+    unapproved = scope_pending_rows(tid)
+    if unapproved:
+        lines.append(f"unapproved_scope={len(unapproved)}: " + ", ".join(f"{k}:{v}" for k, v in unapproved[:10]))
+    if eg:
+        entries = eg.get("entries") or []
+        denies = [e for e in entries if e.get("decision") == "deny"]
+        lines.append(
+            f"egress: domains={len(eg.get('domains') or [])} cidrs={len(eg.get('cidrs') or [])} "
+            f"recent_denies={len(denies)}"
+            + ((" last=" + ", ".join(f"{e.get('host')}:{e.get('port')}" for e in denies[-3:])) if denies else "")
+        )
+
+    # Activity: compact headlines (skip noisy thinking/tool_result unless full)
+    shown = items
+    if not full:
+        keep_kinds = {"user", "result", "text", "llm_switch", "system"}
+        shown = [a for a in items if a.get("kind") in keep_kinds or a.get("is_error")]
+        shown = [a for a in shown if a.get("kind") != "thinking"][-30:]
+    if shown:
+        lines.append(f"activity since {cursor} ({len(items)} rows, showing {len(shown)}):")
+        for a in shown:
+            s = (a.get("summary") or "").replace("\n", " ")[:240]
+            lines.append(f"  [{a.get('seq')}] {a.get('ts','')[:19]} {(a.get('worker') or '-'):<10} {a.get('kind'):<8} {s}")
+    if asks:
+        lines.append("ask_operator (awaiting answer):")
+        for a in asks:
+            lines.append(f"  intent={a['intent_id']} seq={a['seq']}: {a['text'][:400]}")
+    if pend:
+        lines.append("pending approvals (for this task):")
+        for p in pend[:10]:
+            ti = p.get("tool_input")
+            lines.append(f"  id={p.get('id')} tool={p.get('tool_name')} agent={p.get('agent_name')} input={jdumps(ti)[:160]}")
+    if advance and new_cursor > cursor:
+        r = registry()
+        r.setdefault(tid, {})["cursor"] = new_cursor
+        reg_save(r)
+        lines.append(f"(cursor advanced to {new_cursor})")
+    return "\n".join(lines), {
+        "task": d, "outcome": out, "activity": items, "asks": asks, "pending": pend,
+        "unapproved_scope": unapproved, "egress": eg, "cursor": new_cursor,
+    }
+
+
+# ---------------------------------------------------------------- commands
+def cmd_login(_):
+    login(force=True)
+    print("logged in")
+
+
+def cmd_status(_):
+    h = api("GET", "/api/health")
+    t = api("GET", "/api/tasks")
+    print(f"health ok={h.get('ok')} version={h.get('version')} isolation={(h.get('isolation') or {}).get('mode')}")
+    print(f"tasks={len(t.get('tasks', []))} active={t.get('active') or '-'}")
+
+
+def cmd_tasks(_):
+    res = api("GET", "/api/tasks")
+    r = registry()
+    for t in res.get("tasks", []):
+        tid = str(t.get("id"))
+        lab = (r.get(tid) or {}).get("label") or t.get("name") or (t.get("description") or "")[:40]
+        print(f"#{tid:<4} {t.get('status'):<8} goals={t.get('goals_met')}/{t.get('goals_total')} {lab}")
+
+
+def cmd_use(args):
+    tid = resolve_task(args.task, allow_current=False)
+    r = registry()
+    r["_current"] = tid
+    reg_save(r)
+    print(f"current task #{tid}")
+
+
+def cmd_task_create(args):
+    desc = args.desc or ""
+    goal = args.goal or ""
+    if not desc or not goal:
+        die("--desc and --goal are required")
+    preset = {"light": 1800, "standard": 7200, "deep": 28800}.get(args.preset or "", 0)
+    timeout = args.timeout if args.timeout is not None else preset
+    body = {
+        "name": args.name or "",
+        "description": desc,
+        "goal": goal,
+        "turbo": not args.no_turbo,
+        "seed_first_intent": bool(args.seed),
+        "plan_heartbeat_seconds": args.heartbeat or 600,
+    }
+    if timeout:
+        body["timeout_seconds"] = timeout
+    if args.mode:
+        body["task_mode"] = args.mode
+    if args.coverage_profile:
+        body["coverage_profile"] = args.coverage_profile
+    if args.target_gate:
+        body["target_gate"] = args.target_gate == "on"
+    t = api("POST", "/api/tasks", body, timeout=60)
+    tid = str(t.get("id"))
+    r = registry()
+    r[tid] = {"label": args.name or desc[:40], "goal": goal, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "cursor": 0}
+    r["_current"] = tid
+    reg_save(r)
+    # pre-seed operator-approved scope so sandbox egress opens immediately
+    for sv in args.scope or []:
+        if ":" not in sv:
+            die(f"bad --scope {sv!r} (want kind:value, e.g. subdomain:example.com)")
+        kind, val = sv.split(":", 1)
+        try:
+            approve_scope_row(tid, kind, val, reason="pre-seeded by gopro task create")
+        except SystemExit:
+            print(f"warning: scope {sv} failed", file=sys.stderr)
+    print(f"created task #{tid}" + (f" [{r[tid]['label']}]" if r[tid]["label"] else ""))
+
+
+def cmd_task_show(args):
+    tid = resolve_task(args.task)
+    d = task_detail(tid)
+    print(jdumps(d) if args.json else
+          f"#{tid} status={d.get('status')} paused={d.get('paused')} goals={d.get('goals_met')}/{d.get('goals_total')} "
+          f"in_flight={d.get('in_flight')} turbo={d.get('turbo')} target_gate={d.get('target_gate')}")
+    if args.json:
+        return
+    print("description:", (d.get("description") or "")[:300])
+    print("goal:", (d.get("goal") or "")[:500])
+
+
+def cmd_task_label(args):
+    tid = resolve_task(args.task)
+    r = registry()
+    r.setdefault(tid, {})["label"] = args.label
+    reg_save(r)
+    print(f"task #{tid} labeled {args.label!r}")
+
+
+def cmd_task_set(args):
+    tid = resolve_task(args.task)
+    r = registry()
+    m = r.setdefault(tid, {})
+    m.setdefault("resources", {})
+    for kv in args.kv:
+        if "=" not in kv:
+            die("want key=value")
+        k, v = kv.split("=", 1)
+        m["resources"][k] = v
+    reg_save(r)
+    print(jdumps(m["resources"]))
+
+
+def cmd_receipt(args):
+    tid = resolve_task(args.task)
+    txt, data = compact_receipt(tid, full=args.full, advance=not args.peek)
+    if args.json:
+        print(jdumps({"text": txt, "data": data}))
+    else:
+        print(txt)
+
+
+def cmd_activity(args):
+    tid = resolve_task(args.task)
+    cursor = args.since
+    if cursor is None:
+        cursor = int(task_meta(tid).get("cursor", 0) or 0)
+    items, nc = activity(tid, since=cursor, limit=args.limit)
+    if args.json:
+        print(jdumps({"items": items, "cursor": nc}))
+    else:
+        for a in items:
+            s = (a.get("summary") or "").replace("\n", " ")[:300]
+            print(f"[{a.get('seq')}] {a.get('ts','')[:19]} {(a.get('worker') or '-'):<10} {a.get('kind'):<8} {s}")
+        print(f"cursor={nc}")
+    if args.advance:
+        r = registry()
+        r.setdefault(tid, {})["cursor"] = nc
+        reg_save(r)
+
+
+def cmd_wait(args):
+    tid = resolve_task(args.task)
+    meta = task_meta(tid)
+    cursor = int(meta.get("cursor", 0) or 0)
+    last_act = time.time()
+    started = time.time()
+    last_status = None
+    last_state_sig = None
+    while True:
+        d = task_detail(tid)
+        st = d.get("status")
+        new_items, nc = activity(tid, since=cursor, limit=200)
+        if new_items:
+            last_act = time.time()
+            for a in new_items:
+                if a.get("kind") in ("thinking", "tool_result") and not a.get("is_error"):
+                    continue
+                s = (a.get("summary") or "").replace("\n", " ")[:220]
+                print(f"[{a.get('seq')}] {(a.get('worker') or '-'):<10} {a.get('kind'):<8} {s}", flush=True)
+            cursor = nc
+            r = registry()
+            r.setdefault(tid, {})["cursor"] = cursor
+            reg_save(r)
+        if st != last_status:
+            print(f"-- status={st} goals={d.get('goals_met')}/{d.get('goals_total')} in_flight={d.get('in_flight')} --", flush=True)
+            last_status = st
+        sig = (
+            tuple(sorted((p.get("id") for p in pending_list() if str(p.get("task_id") or "") == str(tid)))),
+            len(scope_pending_rows(tid)) if args.watch_scope else 0,
+        )
+        if sig != last_state_sig:
+            if sig[0]:
+                print(f"-- pending approvals: {list(sig[0])} --", flush=True)
+            if sig[1]:
+                print(f"-- unapproved scope rows: {sig[1]} --", flush=True)
+            last_state_sig = sig
+        if st in TERMINAL:
+            txt, _ = compact_receipt(tid, full=False, advance=True)
+            print("\n=== TERMINAL ===\n" + txt, flush=True)
+            return 0
+        asks = ask_operator_questions(tid, since=max(0, cursor - 200))
+        if asks:
+            print("\n=== ASK_OPERATOR (needs answer) ===", flush=True)
+            for a in asks:
+                print(f"intent={a['intent_id']} seq={a['seq']}: {a['text']}", flush=True)
+            return 10
+        if d.get("paused") and not args.ignore_paused:
+            print(f"\n=== PAUSED (status={st}) ===", flush=True)
+            return 10
+        if args.watch_scope and sig[1]:
+            print(f"\n=== SCOPE APPROVAL NEEDED ({sig[1]}) ===", flush=True)
+            return 10
+        if args.stall_min and (time.time() - last_act) > args.stall_min * 60:
+            print(f"\n=== STALLED: no new activity for {args.stall_min} min ===", flush=True)
+            return 11
+        if args.max_wait and (time.time() - started) > args.max_wait:
+            print(f"\n=== WAIT TIMEOUT after {args.max_wait}s (still {st}) ===", flush=True)
+            return 12
+        time.sleep(args.interval)
+
+
+def cmd_chat(args):
+    tid = resolve_task(args.task)
+    before, _ = activity(tid, since=0, limit=1)
+    start_seq = int(before[-1]["seq"]) if before else 0
+    # find current max seq
+    all_items, cur = activity(tid, since=0, limit=1)
+    # we need the latest seq: query with a huge since? use overview: fetch last page via since cursor from /api/exploration/activity? no total. Use task detail? We can read with since=0 limit=1000 and take last if small. Better: use mainagent activity list since=cur? cur from since=0 limit=1 is 0 or first seq. Use /api/exploration/activity?task=id&since=0&limit=1000 first item only doesn't give max.
+    # Simple approach: read last page via history endpoint (desc order).
+    hist = api("GET", "/api/exploration/activity/history", query={"task": tid, "session": "main", "limit": 1})
+    items = hist.get("items", []) if isinstance(hist, dict) else []
+    start_seq = int(items[0]["seq"]) if items else 0
+    res = api("POST", "/api/chat", {"message": args.message}, query={"task": tid}, timeout=60)
+    if res.get("mode") == "rule":
+        print(res.get("reply", ""))
+        return
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        s = api("GET", f"/api/tasks/{tid}/chat/status")
+        if not s.get("running"):
+            break
+        time.sleep(1.5)
+    hist = api("GET", "/api/exploration/activity/history", query={"task": tid, "session": "main", "limit": 30})
+    items = hist.get("items", []) if isinstance(hist, dict) else []
+    answers = [a for a in items if a.get("worker") == "mainagent" and a.get("kind") == "text" and int(a.get("seq", 0)) > start_seq]
+    if answers:
+        print(answers[0].get("summary", ""))
+    else:
+        print("(no main-agent answer captured; task may still be running — check `gopro receipt`)")
+
+
+def cmd_chat_status(args):
+    tid = resolve_task(args.task)
+    print(jdumps(api("GET", f"/api/tasks/{tid}/chat/status")))
+
+
+def cmd_approve_list(args):
+    tid = resolve_task(args.task) if args.task else None
+    pend = pending_list()
+    if tid:
+        pend = [p for p in pend if str(p.get("task_id") or "") == str(tid)]
+    if args.json:
+        print(jdumps(pend))
+        return
+    for p in pend:
+        print(f"{p.get('id')} task={p.get('task_id')} agent={p.get('agent_name')} tool={p.get('tool_name')} input={jdumps(p.get('tool_input'))[:200]}")
+    if not pend:
+        print("no pending approvals")
+
+
+def cmd_approve_decide(args):
+    res = api("POST", f"/api/intercept/pending/{args.pending_id}/decide", {"decision": args.decision})
+    print(jdumps(res))
+
+
+def cmd_approve_all(args):
+    tid = resolve_task(args.task) if args.task else None
+    pend = pending_list()
+    if tid:
+        pend = [p for p in pend if str(p.get("task_id") or "") == str(tid)]
+    ids = [int(p["id"]) for p in pend]
+    if not ids:
+        print("nothing to approve")
+        return
+    res = api("POST", "/api/intercept/pending/batch-decide", {"ids": ids, "decision": args.decision})
+    print(jdumps(res))
+
+
+def cmd_scope_list(args):
+    tid = resolve_task(args.task)
+    res = scope_list(tid)
+    if args.json:
+        print(jdumps(res))
+        return
+    for r in res.get("scope", []) or []:
+        mark = "OK " if r.get("approved_by_operator") else "PEND"
+        val = r.get("domain") or r.get("net") or r.get("value") or r.get("company_id") or ""
+        print(f"{r.get('id'):>5} {mark} {r.get('kind'):<12} {val}  src={r.get('source')}")
+    print("egress:", ", ".join(res.get("egress") and [f"{e.get('kind')}:{e.get('value')}" for e in res.get("egress")] or []) or "(none)")
+
+
+def cmd_scope_add(args):
+    tid = resolve_task(args.task)
+    res = approve_scope_row(tid, args.kind, args.value, reason=args.reason or "gopro-cli")
+    print(jdumps(res))
+
+
+def cmd_scope_approve_pending(args):
+    tid = resolve_task(args.task)
+    pend = scope_pending_rows(tid)
+    done = 0
+    for kind, val in pend:
+        try:
+            approve_scope_row(tid, kind, val)
+            done += 1
+            print(f"approved {kind}:{val}")
+        except SystemExit:
+            print(f"failed {kind}:{val}", file=sys.stderr)
+    print(f"approved {done}/{len(pend)}")
+
+
+def cmd_egress(args):
+    tid = resolve_task(args.task)
+    res = api("GET", f"/api/tasks/{tid}/egress")
+    if args.json:
+        print(jdumps(res))
+        return
+    print("sandbox_mode:", res.get("sandbox_mode"), "allowlist domains:", len(res.get("domains") or []), "cidrs:", len(res.get("cidrs") or []))
+    for e in (res.get("entries") or [])[-args.limit:]:
+        print(f"{e.get('ts','')[:19]} {e.get('protocol',''):<20} {e.get('decision',''):<5} {e.get('host')}:{e.get('port')} {e.get('resolved_ip','')}")
+
+
+def cmd_findings(args):
+    tid = resolve_task(args.task)
+    res = api("GET", "/api/exploration/findings", query={"task": tid})
+    items = res if isinstance(res, list) else res.get("items", [])
+    if args.json:
+        print(jdumps(items))
+        return
+    for f in items:
+        p = parse_intent({"payload": f.get("payload")}) if isinstance(f.get("payload"), str) else (f.get("payload") or f)
+        print(jdumps(f)[:400])
+
+
+def cmd_outcome(args):
+    tid = resolve_task(args.task)
+    res = api("GET", f"/api/tasks/{tid}/outcome")
+    print(jdumps(res))
+
+
+def cmd_answer(args):
+    tid = resolve_task(args.task)
+    rid = args.request_id or ("gopro-" + uuid.uuid4().hex[:16])
+    res = api("POST", f"/api/tasks/{tid}/intents/{args.intent_id}/messages", {"message": args.message, "request_id": rid})
+    print(jdumps(res))
+
+
+def cmd_control(args):
+    tid = resolve_task(args.task)
+    res = api("POST", f"/api/tasks/{tid}/control", {"action": args.action})
+    print(jdumps(res))
+
+
+def cmd_intent(args):
+    tid = resolve_task(args.task)
+    body = {"action": args.action}
+    if args.action == "cancel":
+        body["reason"] = args.reason or "cancelled by gopro-cli"
+        if args.mode:
+            body["mode"] = args.mode
+    res = api("POST", f"/api/tasks/{tid}/intents/{args.intent_id}/control", body)
+    print(jdumps(res))
+
+
+def cmd_rerun(args):
+    tid = resolve_task(args.task)
+    if args.intent_id == "blocked":
+        res = api("POST", f"/api/tasks/{tid}/intents/rerun-blocked", {})
+    else:
+        res = api("POST", f"/api/tasks/{tid}/intents/{args.intent_id}/rerun", {})
+    print(jdumps(res))
+
+
+def cmd_extend(args):
+    tid = resolve_task(args.task)
+    res = api("POST", f"/api/tasks/{tid}/extend", {"seconds": args.seconds})
+    print(jdumps(res))
+
+
+def cmd_goal(args):
+    tid = resolve_task(args.task)
+    if args.action == "add":
+        res = api("POST", f"/api/tasks/{tid}/goals", {"text": args.text})
+    elif args.action == "list":
+        res = api("GET", f"/api/tasks/{tid}/goals")
+    else:
+        die("unknown goal action")
+    print(jdumps(res))
+
+
+def cmd_constraint(args):
+    tid = resolve_task(args.task)
+    if args.action == "add":
+        res = api("POST", f"/api/tasks/{tid}/constraints", {"text": args.text, "kind": args.kind or "deny"})
+    else:
+        res = api("GET", f"/api/tasks/{tid}/constraints")
+    print(jdumps(res))
+
+
+def cmd_raw(args):
+    body = json.loads(args.body) if args.body else None
+    print(jdumps(api(args.method.upper(), args.path, body, timeout=120)))
+
+
+def cmd_setup(args):
+    """Write ~/.gopro/config.json and log in."""
+    data = {"url": args.url.rstrip("/"), "username": args.user, "password": args.password}
+    _save_json(CONFIG_PATH, data)
+    login(force=True)
+    print(f"configured {CONFIG_PATH} -> {data['url']}")
+
+
+def cmd_pending_scope(args):
+    tid = resolve_task(args.task)
+    rows = scope_pending_rows(tid)
+    print(jdumps([{"kind": k, "value": v} for k, v in rows]))
+
+
+# ---------------------------------------------------------------- argparse
+def build_parser():
+    p = argparse.ArgumentParser(prog="gopro", description="GO PRO operator CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("login").set_defaults(fn=cmd_login)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    sub.add_parser("tasks").set_defaults(fn=cmd_tasks)
+
+    sp = sub.add_parser("setup")
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--user", default="GO PRO")
+    sp.add_argument("--password", required=True)
+    sp.set_defaults(fn=cmd_setup)
+
+    sp = sub.add_parser("use")
+    sp.add_argument("task")
+    sp.set_defaults(fn=cmd_use)
+
+    t = sub.add_parser("task")
+    tsub = t.add_subparsers(dest="task_cmd", required=True)
+    c = tsub.add_parser("create")
+    c.add_argument("--name", default="")
+    c.add_argument("--desc", required=True)
+    c.add_argument("--goal", required=True)
+    c.add_argument("--mode", choices=["goal", "coverage"])
+    c.add_argument("--coverage-profile", choices=["web_api", "auth_access", "recon_surface", "android_apk"])
+    c.add_argument("--timeout", type=int, help="seconds")
+    c.add_argument("--preset", choices=["light", "standard", "deep"])
+    c.add_argument("--heartbeat", type=int, default=600)
+    c.add_argument("--seed", action="store_true")
+    c.add_argument("--no-turbo", action="store_true")
+    c.add_argument("--target-gate", choices=["on", "off"])
+    c.add_argument("--scope", action="append", help="kind:value (subdomain:example.com, ip:1.2.3.4, cidr:10.0.0.0/24, root_domain:example.com)")
+    c.set_defaults(fn=cmd_task_create)
+    c = tsub.add_parser("show")
+    c.add_argument("task")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_task_show)
+    c = tsub.add_parser("label")
+    c.add_argument("task")
+    c.add_argument("label")
+    c.set_defaults(fn=cmd_task_label)
+    c = tsub.add_parser("set")
+    c.add_argument("task")
+    c.add_argument("kv", nargs="+")
+    c.set_defaults(fn=cmd_task_set)
+
+    r = sub.add_parser("receipt")
+    r.add_argument("task", nargs="?")
+    r.add_argument("--full", action="store_true")
+    r.add_argument("--peek", action="store_true", help="do not advance the activity cursor")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(fn=cmd_receipt)
+
+    a = sub.add_parser("activity")
+    a.add_argument("task", nargs="?")
+    a.add_argument("--since", type=int)
+    a.add_argument("--limit", type=int, default=300)
+    a.add_argument("--advance", action="store_true")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(fn=cmd_activity)
+
+    w = sub.add_parser("wait")
+    w.add_argument("task", nargs="?")
+    w.add_argument("--interval", type=float, default=15)
+    w.add_argument("--stall-min", type=float, default=0)
+    w.add_argument("--max-wait", type=float, default=0)
+    w.add_argument("--watch-scope", action="store_true")
+    w.add_argument("--ignore-paused", action="store_true")
+    w.set_defaults(fn=cmd_wait)
+
+    ch = sub.add_parser("chat")
+    ch.add_argument("task")
+    ch.add_argument("message")
+    ch.add_argument("--timeout", type=int, default=300)
+    ch.set_defaults(fn=cmd_chat)
+    c = sub.add_parser("chat-status")
+    c.add_argument("task", nargs="?")
+    c.set_defaults(fn=cmd_chat_status)
+
+    ap = sub.add_parser("approve")
+    apsub = ap.add_subparsers(dest="approve_cmd", required=True)
+    c = apsub.add_parser("list")
+    c.add_argument("--task")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_approve_list)
+    c = apsub.add_parser("decide")
+    c.add_argument("pending_id", type=int)
+    c.add_argument("decision", choices=["allow", "deny"])
+    c.set_defaults(fn=cmd_approve_decide)
+    c = apsub.add_parser("all")
+    c.add_argument("--task")
+    c.add_argument("--decision", choices=["allow", "deny"], default="allow")
+    c.set_defaults(fn=cmd_approve_all)
+
+    sc = sub.add_parser("scope")
+    scsub = sc.add_subparsers(dest="scope_cmd", required=True)
+    c = scsub.add_parser("list")
+    c.add_argument("task", nargs="?")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_scope_list)
+    c = scsub.add_parser("add")
+    c.add_argument("task")
+    c.add_argument("kind", choices=sorted(SCOPE_KINDS))
+    c.add_argument("value")
+    c.add_argument("--reason", default="")
+    c.set_defaults(fn=cmd_scope_add)
+    c = scsub.add_parser("approve-pending")
+    c.add_argument("task", nargs="?")
+    c.set_defaults(fn=cmd_scope_approve_pending)
+    c = scsub.add_parser("pending")
+    c.add_argument("task", nargs="?")
+    c.set_defaults(fn=cmd_pending_scope)
+
+    e = sub.add_parser("egress")
+    e.add_argument("task", nargs="?")
+    e.add_argument("--limit", type=int, default=20)
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(fn=cmd_egress)
+
+    f = sub.add_parser("findings")
+    f.add_argument("task", nargs="?")
+    f.add_argument("--json", action="store_true")
+    f.set_defaults(fn=cmd_findings)
+
+    o = sub.add_parser("outcome")
+    o.add_argument("task", nargs="?")
+    o.add_argument("--json", action="store_true")
+    o.set_defaults(fn=cmd_outcome)
+
+    an = sub.add_parser("answer")
+    an.add_argument("task")
+    an.add_argument("intent_id")
+    an.add_argument("message")
+    an.add_argument("--request-id", default="")
+    an.set_defaults(fn=cmd_answer)
+
+    ct = sub.add_parser("control")
+    ct.add_argument("task")
+    ct.add_argument("action", choices=["pause", "resume", "resume_planning"])
+    ct.set_defaults(fn=cmd_control)
+
+    it = sub.add_parser("intent")
+    it.add_argument("task")
+    it.add_argument("intent_id")
+    it.add_argument("action", choices=["pause", "resume", "cancel"])
+    it.add_argument("--reason", default="")
+    it.add_argument("--mode", choices=["soft", "hard"])
+    it.set_defaults(fn=cmd_intent)
+
+    rr = sub.add_parser("rerun")
+    rr.add_argument("task")
+    rr.add_argument("intent_id", help="intent id or 'blocked'")
+    rr.set_defaults(fn=cmd_rerun)
+
+    ex = sub.add_parser("extend")
+    ex.add_argument("task")
+    ex.add_argument("seconds", type=int)
+    ex.set_defaults(fn=cmd_extend)
+
+    g = sub.add_parser("goal")
+    g.add_argument("action", choices=["add", "list"])
+    g.add_argument("task")
+    g.add_argument("text", nargs="?", default="")
+    g.set_defaults(fn=cmd_goal)
+
+    co = sub.add_parser("constraint")
+    co.add_argument("action", choices=["add", "list"])
+    co.add_argument("task")
+    co.add_argument("text", nargs="?", default="")
+    co.add_argument("--kind", choices=["allow", "deny"], default="deny")
+    co.set_defaults(fn=cmd_constraint)
+
+    rw = sub.add_parser("raw")
+    rw.add_argument("method")
+    rw.add_argument("path")
+    rw.add_argument("body", nargs="?", default="")
+    rw.set_defaults(fn=cmd_raw)
+    return p
+
+
+def main():
+    p = build_parser()
+    args = p.parse_args()
+    try:
+        rc = args.fn(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    sys.exit(rc or 0)
+
+
+if __name__ == "__main__":
+    main()
