@@ -352,6 +352,18 @@ var legacyTokenLog sync.Once
 // (loadPasswordVersion). Returning false
 // here forces them to sign in again (#790, question 4); once jwtTTL has
 // passed after the upgrade, this can go.
+// sessionTTL is the lifetime of newly issued session tokens. It defaults to
+// jwtTTL (7 days) and may be raised with ARTEX_JWT_TTL (a Go duration such as
+// "2160h" for 90 days) for long-lived operator credentials.
+func sessionTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_JWT_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return jwtTTL
+}
+
 func legacyTokenOK(c *sessionClaims) bool {
 	if c.Subject != artexUsername || c.IssuedAt == nil || c.ExpiresAt == nil ||
 		!c.IssuedAt.Before(legacyIssuedBefore) || c.ExpiresAt.Sub(c.IssuedAt.Time) > jwtTTL {
@@ -635,7 +647,7 @@ func (s *Server) issueSession(r *http.Request, u *db.User, version int64) (strin
 		return "", err
 	}
 	// NumericDate keeps whole seconds; the row gets the same instant.
-	exp := time.Now().Add(jwtTTL).Truncate(time.Second)
+	exp := time.Now().Add(sessionTTL()).Truncate(time.Second)
 	if _, err := store.CreateSession(jti, u.ID, exp, sessionUserAgent(r), clientIP(r, s.trustedProxies)); err != nil {
 		// db.ErrUserDisabled covers a missing user too; the caller read the
 		// user, so here it means disabled (or deleted) since then.
