@@ -65,6 +65,11 @@ const (
 	// EnvCaptureToken carries the recording proxy's capture token to a
 	// chained egress proxy (ExecCapture.Token).
 	EnvCaptureToken = "ARTEX_CAPTURE_TOKEN"
+	// EnvEgressUpstream is an optional upstream egress proxy (http://, https://
+	// or socks5://, optional user:pass) that every task egress proxy forwards
+	// its allowed target connections through. Empty means the proxy dials
+	// targets directly from the runner host.
+	EnvEgressUpstream = "ARTEX_EGRESS_UPSTREAM"
 	// DefaultCaptureDirectPort is the egress proxy's direct leg: the recording
 	// proxy sends a chained connection back here, and it is checked, pinned
 	// and dialled like any other connection of the proxy.

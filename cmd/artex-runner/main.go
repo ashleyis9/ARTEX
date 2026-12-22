@@ -194,7 +194,14 @@ func buildBackend() (sandbox.Backend, error) {
 			log.Printf("[runner] %s is not set; ADB protocol traffic on configured endpoints will be refused", sandbox.EnvADBSerial)
 		}
 		captureUpstream := strings.TrimSpace(os.Getenv(sandbox.EnvCaptureUpstream))
-		log.Printf("[runner] backend=docker socket=%s adb_endpoints=%d adb_serial=%t", sock, len(adbEndpoints), adbSerial != "")
+		egressUpstream := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream))
+		if egressUpstream != "" {
+			if _, err := sandbox.ParseUpstreamProxy(egressUpstream); err != nil {
+				log.Printf("[runner] %s: ignoring %q (%v)", sandbox.EnvEgressUpstream, egressUpstream, err)
+				egressUpstream = ""
+			}
+		}
+		log.Printf("[runner] backend=docker socket=%s adb_endpoints=%d adb_serial=%t egress_upstream=%t", sock, len(adbEndpoints), adbSerial != "", egressUpstream != "")
 		return sandbox.NewDockerBackend(sandbox.DockerConfig{
 			Landlock:          landlockMode,
 			SocketPath:        sock,
@@ -214,6 +221,7 @@ func buildBackend() (sandbox.Backend, error) {
 			WorkerKVM:         envBool("ARTEX_WORKER_KVM"),
 			WorkerKVMGID:      envInt("ARTEX_WORKER_KVM_GID"),
 			CaptureUpstream:   captureUpstream,
+			EgressUpstream:    egressUpstream,
 			CaptureNet:        envOr(sandbox.EnvCaptureNet, sandbox.DefaultCaptureNet),
 			WorkerMemoryMiB:   parseWorkerMemoryMiB(os.Getenv(sandbox.EnvWorkerMemoryMiB)),
 			ADBAllowEndpoints: adbEndpoints,

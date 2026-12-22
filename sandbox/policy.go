@@ -143,6 +143,10 @@ type EgressPolicy struct {
 	CIDRs    []netip.Prefix
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
+	// UpstreamProxy, when non-nil, is the upstream egress proxy every allowed
+	// target connection is forwarded through (http/https CONNECT or SOCKS5).
+	// nil dials the target directly.
+	UpstreamProxy *url.URL
 	Logger   *EgressLogger
 	// Never lists prefixes denied even when a scope CIDR covers them (the
 	// Kubernetes backend passes cluster and metadata ranges here).
@@ -570,6 +574,9 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	if p.Dialer != nil {
 		current.Dialer = p.Dialer
 	}
+	if p.UpstreamProxy != nil {
+		current.UpstreamProxy = p.UpstreamProxy
+	}
 	if p.Logger != nil {
 		current.Logger = p.Logger
 	}
@@ -864,6 +871,11 @@ func (p *EgressPolicy) DialPinned(ctx context.Context, host string, port int, pr
 func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int, addr netip.Addr, protocol string) (net.Conn, error) {
 	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
 	dialFn := p.Dialer
+	if p.UpstreamProxy != nil {
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return DialViaUpstreamProxy(ctx, p.UpstreamProxy, network, addr)
+		}
+	}
 	if dialFn == nil {
 		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 		dialFn = d.DialContext

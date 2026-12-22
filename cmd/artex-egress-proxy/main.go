@@ -74,6 +74,14 @@ func main() {
 	if err := policy.SetDeny(deny); err != nil {
 		log.Fatalf("[egress-proxy] invalid deny policy: %v", err)
 	}
+	if raw := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream)); raw != "" {
+		u, err := sandbox.ParseUpstreamProxy(raw)
+		if err != nil {
+			log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvEgressUpstream, err)
+		}
+		policy.UpstreamProxy = u
+		log.Printf("[egress-proxy] task=%s upstream egress proxy %s://%s", taskID, u.Scheme, u.Host)
+	}
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

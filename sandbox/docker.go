@@ -57,6 +57,10 @@ type DockerConfig struct {
 	// read-only at WorkerCaptureDir. Empty keeps traffic capture out of the
 	// sandbox (the proxy dials targets directly, as before).
 	CaptureUpstream string
+	// EgressUpstream is an optional upstream egress proxy (http/https/socks5
+	// URL with optional user:pass) that every task egress proxy forwards its
+	// allowed target connections through. Empty dials targets directly.
+	EgressUpstream string
 	// CaptureNet is the internal network a chained proxy reaches the recording
 	// proxy on (default capture-net). Only the panel and the chained proxies
 	// are on it; a proxy joins it while it is chained and its subnet is on
@@ -1383,6 +1387,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	if tc.capture {
 		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
 	}
+	if b.cfg.EgressUpstream != "" {
+		sh += "|egress_upstream=" + b.cfg.EgressUpstream
+	}
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
 	if tc.capture && tc.workerID != "" && !tc.workerCapture {
@@ -1490,6 +1497,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
 			"ARTEX_NEVER_CIDRS=" + never,
 			EnvADBAllowEndpoints + "=" + FormatADBAllowEndpoints(b.cfg.ADBAllowEndpoints),
+		}
+		if b.cfg.EgressUpstream != "" {
+			proxyEnv = append(proxyEnv, EnvEgressUpstream+"="+b.cfg.EgressUpstream)
 		}
 		if b.cfg.ADBSerial != "" {
 			proxyEnv = append(proxyEnv, EnvADBSerial+"="+b.cfg.ADBSerial)
