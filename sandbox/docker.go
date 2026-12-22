@@ -95,8 +95,9 @@ type DockerConfig struct {
 
 // captureRequest is the capture state one exec request asks for.
 type captureRequest struct {
-	on    bool
-	token string // ExecCapture.Token
+	on       bool
+	token    string // ExecCapture.Token
+	upstream string // per-request EgressUpstream override ("" = DockerConfig.EgressUpstream)
 }
 
 // labelCaptureCA marks a worker created with the capture CA mount.
@@ -1362,6 +1363,12 @@ func workerKVMSpec(gid int) (devices []map[string]string, groups []string) {
 func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	// A request may name the upstream egress proxy (the panel's global proxy) so
+	// it follows the current setting without a runner restart.
+	egressUpstream := b.cfg.EgressUpstream
+	if capture != nil && capture.upstream != "" {
+		egressUpstream = capture.upstream
+	}
 	// Delete may have completed while this request waited for the lifecycle lock.
 	b.mu.Lock()
 	current := b.tasks[tc.taskID] == tc && (epoch == nil || tc.mcpEpoch == *epoch)
@@ -1387,8 +1394,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	if tc.capture {
 		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
 	}
-	if b.cfg.EgressUpstream != "" {
-		sh += "|egress_upstream=" + b.cfg.EgressUpstream
+	if egressUpstream != "" {
+		sh += "|egress_upstream=" + egressUpstream
 	}
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
@@ -1498,8 +1505,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			"ARTEX_NEVER_CIDRS=" + never,
 			EnvADBAllowEndpoints + "=" + FormatADBAllowEndpoints(b.cfg.ADBAllowEndpoints),
 		}
-		if b.cfg.EgressUpstream != "" {
-			proxyEnv = append(proxyEnv, EnvEgressUpstream+"="+b.cfg.EgressUpstream)
+		if egressUpstream != "" {
+			proxyEnv = append(proxyEnv, EnvEgressUpstream+"="+egressUpstream)
 		}
 		if b.cfg.ADBSerial != "" {
 			proxyEnv = append(proxyEnv, EnvADBSerial+"="+b.cfg.ADBSerial)
@@ -1754,7 +1761,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 			return ExecResponse{}, fmt.Errorf("write capture CA: %w", err)
 		}
 	}
-	state := &captureRequest{on: capture}
+	state := &captureRequest{on: capture, upstream: req.EgressUpstream}
 	if capture {
 		state.token = req.Capture.Token
 	}

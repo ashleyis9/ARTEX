@@ -192,6 +192,10 @@ func (g PathGrant) LandlockRule() (landlock.Rule, error) {
 // ExecRequest is the request body for POST /v1/tasks/{id}/exec.
 type ExecRequest struct {
 	Argv []string `json:"argv"`
+	// EgressUpstream optionally overrides the upstream egress proxy for this
+	// task's egress proxy container (http/https/socks5 URL with optional
+	// user:pass). Empty keeps the runner-level ARTEX_EGRESS_UPSTREAM.
+	EgressUpstream string `json:"egress_upstream,omitempty"`
 	// PathGrants are the operator-approved extra directories for this task. They
 	// come from the panel, never from the agent's command or environment.
 	PathGrants   []PathGrant       `json:"path_grants,omitempty"`

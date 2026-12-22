@@ -42,6 +42,10 @@ type SandboxExecutor struct {
 	// carries it to the task's egress proxy, the only client the recording
 	// proxy opens the capture chain for.
 	CaptureToken func() string
+	// EgressUpstream returns the panel's global egress proxy (raw URL, empty =
+	// direct) so each sandbox exec request carries it to the task's egress
+	// proxy; the runner recreates the proxy when the value changes.
+	EgressUpstream func() string
 }
 
 var activeSandboxExecutor atomic.Pointer[SandboxExecutor]
@@ -195,6 +199,9 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ScopeCIDRs:   info.ScopeCIDRs,
 		DenyRules:    info.DenyRules,
 		Capture:      sandboxCapture(ex),
+	}
+	if ex.EgressUpstream != nil {
+		req.EgressUpstream = ex.EgressUpstream()
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {

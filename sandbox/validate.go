@@ -238,6 +238,15 @@ func ValidateExecRequest(req *ExecRequest) error {
 	if err := validateCapture(req.Capture); err != nil {
 		return err
 	}
+	if u := strings.TrimSpace(req.EgressUpstream); u != "" {
+		if len(u) > MaxEnvValueBytes {
+			return fmt.Errorf("%w: egress_upstream is too long", ErrBadRequest)
+		}
+		if _, err := ParseUpstreamProxy(u); err != nil {
+			return fmt.Errorf("%w: egress_upstream: %v", ErrBadRequest, err)
+		}
+		req.EgressUpstream = u
+	}
 	return ValidateEnv(req.Env)
 }
 
