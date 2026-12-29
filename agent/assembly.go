@@ -19,6 +19,7 @@ import (
 type DeferredInfo struct {
 	DNSLogGuidance           string            // code-owned global callback policy, independent of skills
 	SSRFVerificationGuidance string            // operator-configured verification destination, independent of skills
+	KBGuidance               string            // RAG knowledge-base hint; "" when kb is disabled
 	FindingGuidance          string            // derived from the final permitted tools, including DB overrides
 	SkillIndex               string            // names-only skill index for the system prompt ("" when no skills)
 	Deferred                 []string          // all MCP tool names (schema withheld)
@@ -90,6 +91,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	def.DNSLogGuidance = dnslogGuidance
+	def.KBGuidance = kbGuidance()
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}

@@ -77,6 +77,10 @@ type Server struct {
 	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
+	// kb (RAG knowledge base, ported from Tigga); nil when disabled/unconfigured.
+	kb runtimeKB
+	// si (selfimprove, ported from Tigga enhanced/selfimprove); nil when disabled.
+	si *selfImproveRuntime
 
 	// browser is the shared Chromium the operator can watch and take over
 	// (sharedbrowser.go); nil when turned off (-shared-browser=false).
@@ -272,6 +276,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		})
 	}
 	s.initSetupToken()
+	s.initKB()
+	s.initSelfImprove()
 	s.loadPasswordVersion()
 	s.initSideQuestions()
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
@@ -1007,6 +1013,31 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/findings/{finding_id}/delivery-report/generate", perm.Authenticated, s.generateFindingDeliveryReport)
 	s.handle(mux, "GET /api/tasks/{id}/findings/{finding_id}/burp-package", perm.Authenticated, s.downloadFindingBurpPackage)
 	// Pro-line: cyberspace search provider configuration.
+	// RAG knowledge base (ported from Tigga): settings, status, categories, search, scan/index.
+	// Self-improve (ported from Tigga enhanced/selfimprove).
+	s.handle(mux, "GET /api/selfimprove/status", perm.Authenticated, s.siStatus)
+	s.handle(mux, "GET /api/selfimprove/level", perm.Authenticated, s.siGetLevel)
+	s.handle(mux, "PUT /api/selfimprove/level", perm.Authenticated, s.siPutLevel)
+	s.handle(mux, "GET /api/selfimprove/strategy", perm.Authenticated, s.siGetStrategy)
+	s.handle(mux, "PUT /api/selfimprove/strategy", perm.Authenticated, s.siPutStrategy)
+	s.handle(mux, "GET /api/selfimprove/ledger", perm.Authenticated, s.siLedger)
+	s.handle(mux, "GET /api/selfimprove/advices", perm.Authenticated, s.siAdvices)
+	s.handle(mux, "POST /api/selfimprove/observe", perm.Authenticated, s.siObserve)
+	s.handle(mux, "POST /api/selfimprove/scan", perm.Authenticated, s.siScan)
+	s.handle(mux, "GET /api/selfimprove/detector", perm.Authenticated, s.siDetector)
+	s.handle(mux, "GET /api/selfimprove/proposals", perm.Authenticated, s.siProposals)
+	s.handle(mux, "POST /api/selfimprove/decide", perm.Authenticated, s.siDecide)
+	s.handle(mux, "POST /api/selfimprove/rollback", perm.Authenticated, s.siRollback)
+	s.handle(mux, "POST /api/selfimprove/strategy/diff", perm.Authenticated, s.siPutStrategyDiff)
+	s.handle(mux, "GET /api/selfimprove/strategy/preview", perm.Authenticated, s.siStrategyPreview)
+	s.handle(mux, "POST /api/selfimprove/strategy/threshold", perm.Authenticated, s.siProposeThreshold)
+	s.handle(mux, "GET /api/selfimprove/strategy/threshold", perm.Authenticated, s.siGetThreshold)
+	s.handle(mux, "POST /api/selfimprove/skill", perm.Authenticated, s.siProposeSkill)
+	s.handle(mux, "GET /api/kb/status", perm.Authenticated, s.kbStatus)
+	s.handle(mux, "PUT /api/kb/settings", perm.Authenticated, s.kbPutSettings)
+	s.handle(mux, "GET /api/kb/categories", perm.Authenticated, s.kbCategories)
+	s.handle(mux, "POST /api/kb/search", perm.Authenticated, s.kbSearch)
+	s.handle(mux, "POST /api/kb/scan", perm.Authenticated, s.kbScan)
 	s.handle(mux, "GET /api/cyberspace-search/providers", perm.Authenticated, s.listCyberspaceSearch)
 	s.handle(mux, "PUT /api/cyberspace-search/providers/{provider}", perm.Authenticated, s.saveCyberspaceSearch)
 	s.handle(mux, "POST /api/cyberspace-search/test", perm.Authenticated, s.testCyberspaceSearch)

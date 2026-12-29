@@ -798,12 +798,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// list_facts / list_companies / list_worker_traces.
 	}
 	tools = append(tools, t.wafw00fProbe(), t.browserXSSVerify(), t.wafPayloadVariants())
+	tools = append(tools, t.kbTools()...)
 	return tools
 }
 
 // MainAgentTools returns the human-interface tool set.
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		t.networkAccess(), t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
@@ -824,6 +825,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		// (by type + paginated), and decide on supplementary testing yourself.
 		t.listUntestedAssets(),
 	}
+	return append(tools, t.kbTools()...)
 }
 
 // AllDomainTools returns the union of all domain tools across all agent types,
