@@ -2333,3 +2333,57 @@ export interface UpdateProgress {
   version?: string;
   error?: string;
 }
+
+// ---- server status (ported from Tigga enhanced/serverstatus) ----
+export interface ServerStatusInput {
+  id: string;
+  name: string;
+  glances: string;
+  auth?: { username?: string; password?: string; password_file?: string };
+  vnstat?: string;
+  tags?: string[];
+}
+
+export interface ServerStatusListEntry {
+  server: ServerStatusInput;
+  online: boolean;
+  lastAt?: string;
+  lastError?: string;
+}
+
+export interface ServerStatusOverview {
+  server: {
+    id: string;
+    name: string;
+    online: boolean;
+    hostname?: string;
+    os?: string;
+    kernel?: string;
+    uptime?: string;
+    cpuName?: string;
+    tags?: string[];
+  };
+  cpu: { total: number; user: number; system: number; iowait: number; idle: number; cores: number };
+  mem: { total: number; used: number; available: number; free: number; cached: number; percent: number };
+  load: { min1: number; min5: number; min15: number };
+  fs: { mount: string; device: string; fsType: string; size: number; used: number; free: number; percent: number }[];
+  net: { iface: string; rxRate: number; txRate: number; rxTotal: number; txTotal: number }[];
+  traffic?: {
+    source: string;
+    iface?: string;
+    dayRx: number;
+    dayTx: number;
+    monthRx: number;
+    monthTx: number;
+    hasDay: boolean;
+    hasMonth: boolean;
+  } | null;
+  sampledAt?: string;
+  error?: string;
+}
+
+export interface ServerStatusPoint {
+  t: number;
+  cpu: number;
+  mem: number;
+}

@@ -35,6 +35,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/server/perm"
+	"github.com/Autumn-27/artex/serverstatus"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -81,6 +82,8 @@ type Server struct {
 	kb runtimeKB
 	// si (selfimprove, ported from Tigga enhanced/selfimprove); nil when disabled.
 	si *selfImproveRuntime
+	// serverStatus (ported from Tigga enhanced/serverstatus): multi-server Glances+vnstat sampler.
+	serverStatus *serverstatus.Sampler
 
 	// browser is the shared Chromium the operator can watch and take over
 	// (sharedbrowser.go); nil when turned off (-shared-browser=false).
@@ -278,6 +281,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.initSetupToken()
 	s.initKB()
 	s.initSelfImprove()
+	s.initServerStatus()
 	s.loadPasswordVersion()
 	s.initSideQuestions()
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
@@ -1334,6 +1338,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PUT /api/intercept/judge", perm.Authenticated, s.interceptSetJudgeConfig)
 	s.handle(mux, "GET /api/intercept/judge/usage", perm.Authenticated, s.interceptJudgeUsage) // cumulative token usage of fallback approval
 
+	s.registerServerStatusRoutes(mux)
 	return mux
 }
 

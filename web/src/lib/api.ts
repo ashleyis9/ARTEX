@@ -127,6 +127,10 @@ import type {
   TaskRunWindow,
   TaskScopeRow,
   TaskTemplate,
+  ServerStatusInput,
+  ServerStatusListEntry,
+  ServerStatusOverview,
+  ServerStatusPoint,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -1879,6 +1883,18 @@ export const api = {
     put<CyberspaceSearchProvider>(`/cyberspace-search/providers/${encodeURIComponent(id)}`, config),
   testCyberspaceSearchProviders: () =>
     post<{ providers: CyberspaceSearchProvider[] }>("/cyberspace-search/test").then((r) => arr(r.providers)),
+
+  // ---- server status (ported from Tigga enhanced/serverstatus) ----
+  serverStatusServers: () =>
+    get<{ enabled: boolean; servers: ServerStatusListEntry[] }>("/server-status/servers"),
+  serverStatusOverview: (id: string) =>
+    get<{ enabled: boolean; overview?: ServerStatusOverview }>(`/server-status/overview?server=${encodeURIComponent(id)}`),
+  serverStatusHistory: (id: string) =>
+    get<{ server: string; points: ServerStatusPoint[] }>(`/server-status/history?server=${encodeURIComponent(id)}`),
+  serverStatusSave: (input: ServerStatusInput) => post<{ ok: boolean; created: boolean }>("/server-status/servers", input),
+  serverStatusDelete: (id: string) => del<{ ok: boolean }>(`/server-status/servers/${encodeURIComponent(id)}`),
+  serverStatusTest: (input: ServerStatusInput) =>
+    post<{ ok: boolean; error?: string; overview?: ServerStatusOverview }>("/server-status/test", input),
 
   // ---- Pro-line: in-app self-update (server/update.go) ----
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
