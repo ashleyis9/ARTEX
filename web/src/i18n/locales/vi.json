@@ -3002,5 +3002,10 @@
   "Fact IDs": "ID dữ kiện",
   "View the full value in Raw.": "Xem giá trị đầy đủ ở chế độ thô.",
   "PoE L{level}": "PoE cấp {level}",
-  "Server Status": "Trạng thái máy chủ"
+  "Server Status": "Trạng thái máy chủ",
+  "Server status": "Trạng thái máy chủ",
+  "cores": "nhân",
+  "Offline": "Ngoại tuyến",
+  "Open page": "Mở trang",
+  "Hide": "Ẩn"
 }

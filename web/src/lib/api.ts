@@ -1891,6 +1891,8 @@ export const api = {
     get<{ enabled: boolean; overview?: ServerStatusOverview }>(`/server-status/overview?server=${encodeURIComponent(id)}`),
   serverStatusHistory: (id: string) =>
     get<{ server: string; points: ServerStatusPoint[] }>(`/server-status/history?server=${encodeURIComponent(id)}`),
+  serverStatusOverviewAll: () =>
+    get<{ enabled: boolean; overviews: ServerStatusOverview[] }>("/server-status/overview-all"),
   serverStatusSave: (input: ServerStatusInput) => post<{ ok: boolean; created: boolean }>("/server-status/servers", input),
   serverStatusDelete: (id: string) => del<{ ok: boolean }>(`/server-status/servers/${encodeURIComponent(id)}`),
   serverStatusTest: (input: ServerStatusInput) =>

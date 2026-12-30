@@ -2786,7 +2786,7 @@
   "Cache write price": "Cache write price",
   "Optional. EUR per 1M tokens, used to compute the cost of this profile's token usage. 0 = not priced.": "Optional. EUR per 1M tokens, used to compute the cost of this profile's token usage. 0 = not priced.",
   "Chat bot": "Chat bot",
-  "Online": "Online",
+  "Online": "Em linha",
   "Connecting": "Connecting",
   "Failed to load the chat bot settings: {error}": "Failed to load the chat bot settings: {error}",
   "Connected to @{bot} in {ms} ms": "Connected to @{bot} in {ms} ms",
@@ -3002,5 +3002,10 @@
   "Fact IDs": "IDs de fatos",
   "View the full value in Raw.": "Confira o valor completo na visualização bruta.",
   "PoE L{level}": "PoE N{level}",
-  "Server Status": "Status do servidor"
+  "Server Status": "Status do servidor",
+  "Server status": "Status do servidor",
+  "cores": "núcleos",
+  "Offline": "Offline",
+  "Open page": "Abrir página",
+  "Hide": "Ocultar"
 }

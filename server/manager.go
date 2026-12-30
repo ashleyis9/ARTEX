@@ -1991,18 +1991,18 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.FilesDeleted = fileStage.deleted
 	}
 
-	var trafficStage *traffic.HostDeleteStage
+	// Traffic removal is no longer staged inside the PostgreSQL transaction: on
+	// a capture-heavy index one big DELETE (plus its trigram FTS) held both the
+	// Traffic write lock and the PG table locks for minutes to hours, blocking
+	// every other task deletion. The prepare callback only records the hosts
+	// that belonged exclusively to this task (resolved under the asset lock so
+	// a host that becomes shared concurrently is never selected); the real
+	// removal runs afterwards in small committed chunks in the background.
+	var trafficHosts []string
 	var prepare func(pgdb.TaskDeletePreparation) error
 	if opts.DeleteTraffic && m.traffic != nil {
 		prepare = func(p pgdb.TaskDeletePreparation) error {
-			if len(p.TrafficHosts) == 0 {
-				return nil
-			}
-			trafficStage, err = m.traffic.StageDeleteHostsExact(p.TrafficHosts)
-			if err != nil {
-				return err
-			}
-			result.TrafficDeleted = trafficStage.Deleted()
+			trafficHosts = append([]string(nil), p.TrafficHosts...)
 			return nil
 		}
 	}
@@ -2011,23 +2011,36 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		n, opts.DeleteAssets, opts.DeleteFindings, opts.DeleteLLMRecords, prepare,
 	)
 	if err != nil {
-		return result, rollbackTaskDelete(err, trafficStage, fileStage)
+		return result, rollbackTaskDelete(err, nil, fileStage)
 	}
 	result.AssetsDeleted = dbResult.AssetsDeleted
 	result.AssetsDetached = dbResult.AssetsDetached
 	result.FindingsDeleted = dbResult.FindingsDeleted
 	result.LLMRecordsDeleted = dbResult.LLMRecordsDeleted
 
+	// Schedule the chunked traffic sweep after the PostgreSQL commit: rows
+	// tagged with this task id, plus legacy/panel rows (task_id='') on hosts
+	// that belonged only to this task. The synchronous number is a cheap
+	// indexed COUNT so the response still reports what was owned.
+	if opts.DeleteTraffic && m.traffic != nil {
+		if owned, cerr := m.traffic.CountTaskTraffic(id); cerr == nil {
+			result.TrafficDeleted = owned
+		}
+		taskID := id
+		m.traffic.DetachTaskTrafficAsync(id, trafficHosts, func(deleted int64, derr error) {
+			if derr != nil {
+				log.Printf("[traffic] task %s traffic detach stopped: %v (detached %d)", taskID, derr, deleted)
+				return
+			}
+			log.Printf("[traffic] detached task %s traffic: %d exchanges", taskID, deleted)
+		})
+	}
+
 	// PostgreSQL is now authoritative: finalize the staged external deletion and
 	// forget the live task even if a final purge reports an error. Such errors are
 	// typed so the HTTP layer can still tear down the task runtime instead of
 	// incorrectly reviving a task whose database row is already gone.
 	var finalizeErrs []error
-	if trafficStage != nil {
-		if err := trafficStage.Commit(); err != nil {
-			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize traffic deletion: %w", err))
-		}
-	}
 	if fileStage != nil {
 		if err := fileStage.commit(); err != nil {
 			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize task file deletion: %w", err))

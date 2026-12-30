@@ -3002,5 +3002,10 @@
   "Fact IDs": "ID de hechos",
   "View the full value in Raw.": "Consulta el valor completo en la vista sin formato.",
   "PoE L{level}": "PoE N{level}",
-  "Server Status": "Estado del servidor"
+  "Server Status": "Estado del servidor",
+  "Server status": "Estado del servidor",
+  "cores": "núcleos",
+  "Offline": "Desconectado",
+  "Open page": "Abrir página",
+  "Hide": "Ocultar"
 }
