@@ -3007,5 +3007,8 @@
   "cores": "inti",
   "Offline": "Offline",
   "Open page": "Buka halaman",
-  "Hide": "Sembunyikan"
+  "Hide": "Sembunyikan",
+  "Running tasks": "Tugas berjalan",
+  "Elapsed": "Berjalan",
+  "Goals": "Sasaran"
 }

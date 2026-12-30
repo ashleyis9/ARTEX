@@ -3007,5 +3007,8 @@
   "cores": "núcleos",
   "Offline": "Offline",
   "Open page": "Abrir página",
-  "Hide": "Ocultar"
+  "Hide": "Ocultar",
+  "Running tasks": "Tarefas em execução",
+  "Elapsed": "Decorrido",
+  "Goals": "Objetivos"
 }

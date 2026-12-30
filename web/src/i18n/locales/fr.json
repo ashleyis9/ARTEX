@@ -3007,5 +3007,8 @@
   "cores": "cœurs",
   "Offline": "Hors ligne",
   "Open page": "Ouvrir la page",
-  "Hide": "Masquer"
+  "Hide": "Masquer",
+  "Running tasks": "Tâches en cours",
+  "Elapsed": "Écoulé",
+  "Goals": "Objectifs"
 }

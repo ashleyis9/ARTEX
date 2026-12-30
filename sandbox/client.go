@@ -178,6 +178,14 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 }
 
 // Exec calls POST /v1/tasks/{id}/exec.
+// TaskStats returns every tracked task's container resources from the runner.
+// Runners that predate the endpoint answer 404; callers treat that as empty.
+func (c *Client) TaskStats(ctx context.Context) (TaskStatsResponse, error) {
+	var out TaskStatsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/tasks/stats", nil, &out)
+	return out, err
+}
+
 func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := ValidateTaskID(taskID); err != nil {
 		return ExecResponse{}, err

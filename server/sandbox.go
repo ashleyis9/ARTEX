@@ -24,6 +24,13 @@ type SandboxClient interface {
 	Delete(ctx context.Context, taskID string) (sandbox.DeleteResponse, error)
 }
 
+// TaskStatsProvider is the optional runner capability the server-status widget
+// uses to show each tracked task's container CPU/memory. *sandbox.Client
+// implements it; narrow fake clients in tests do not and are simply skipped.
+type TaskStatsProvider interface {
+	TaskStats(ctx context.Context) (sandbox.TaskStatsResponse, error)
+}
+
 // pauseTaskForSandboxFailure shares the task-control transition so runtime, UI
 // and persisted pause state agree. Deletion/terminal guards still apply.
 func (s *Server) pauseTaskForSandboxFailure(taskID string, runnerErr error) {

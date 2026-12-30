@@ -3007,5 +3007,8 @@
   "cores": "核",
   "Offline": "离线",
   "Open page": "打开页面",
-  "Hide": "隐藏"
+  "Hide": "隐藏",
+  "Running tasks": "运行中的任务",
+  "Elapsed": "已运行",
+  "Goals": "目标"
 }

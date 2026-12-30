@@ -36,6 +36,27 @@ const detachChunkRows = 5000
 // detachChunkPause yields to a waiting recorder between two chunks.
 const detachChunkPause = 5 * time.Millisecond
 
+// ftsDefaultAutomerge is the FTS5 default automerge setting; detach leaves it
+// restored so normal recording behaves as before.
+const ftsDefaultAutomerge = 4
+
+// setFTSAutomerge changes the contentless full-text index's automerge setting
+// (0 disables automatic segment merging). The setting is stored in ex_fts_config
+// and therefore persists until changed again; DetachTaskTraffic restores the
+// default at the end and initIndex resets it on startup in case a sweep was
+// interrupted.
+func (t *Traffic) setFTSAutomerge(value int) {
+	if t == nil || !t.fts {
+		return
+	}
+	t.wmu.Lock()
+	_, err := t.db.Exec(`INSERT INTO ex_fts(ex_fts, rank) VALUES('automerge', ?)`, value)
+	t.wmu.Unlock()
+	if err != nil {
+		slog.Warn("[traffic] failed to set full-text automerge", "value", value, "err", err)
+	}
+}
+
 // CountTaskTraffic returns how many recorded exchanges belong to the task id.
 // Cheap (idx_ex_task_ts). Used for the synchronous "traffic_deleted" number in
 // the delete response before the background sweep starts.
@@ -66,6 +87,13 @@ func (t *Traffic) DetachTaskTraffic(taskID string, exclusiveHosts []string) (int
 	if t == nil || strings.TrimSpace(taskID) == "" {
 		return 0, nil
 	}
+	// FTS5 automerge (default 4) merges segments on every delete commit; on a
+	// large index that makes one 5000-row chunk take tens of seconds (observed
+	// 37s/commit). While the bulk sweep runs, automerge is switched off so a
+	// commit is ~0.05s; it is restored afterwards and the existing bounded
+	// reclamation merges the tombstones in the background.
+	t.setFTSAutomerge(0)
+	defer t.setFTSAutomerge(ftsDefaultAutomerge)
 	var total int64
 	byTask := func(limit int) (int64, error) {
 		return t.detachChunk(`task_id=?`, limit, taskID)

@@ -2387,3 +2387,35 @@ export interface ServerStatusPoint {
   cpu: number;
   mem: number;
 }
+
+// ---- server status: running task resources (/api/server-status/tasks) ----
+export interface TaskContainerStat {
+  component: "worker" | "egress-proxy";
+  container: string;
+  running: boolean;
+  cpu_percent: number;
+  mem_usage: number;
+  mem_limit: number;
+  mem_percent: number;
+  pids: number;
+}
+
+export interface ServerStatusTask {
+  id: string;
+  name: string;
+  status: string;
+  paused: boolean;
+  task_mode?: string;
+  created_unix: number;
+  first_run_unix?: number;
+  last_activity_unix?: number;
+  run_seconds?: number;
+  goals_total: number;
+  goals_met: number;
+  in_flight: number;
+  findings: { critical: number; high: number; medium: number; low: number };
+  tokens: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number };
+  containers?: TaskContainerStat[];
+  container_cpu_percent?: number;
+  container_mem_usage?: number;
+}

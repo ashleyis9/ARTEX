@@ -3007,5 +3007,8 @@
   "cores": "çekirdek",
   "Offline": "Çevrimdışı",
   "Open page": "Sayfayı aç",
-  "Hide": "Gizle"
+  "Hide": "Gizle",
+  "Running tasks": "Çalışan görevler",
+  "Elapsed": "Geçen",
+  "Goals": "Hedefler"
 }

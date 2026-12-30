@@ -545,6 +545,12 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, ftsPendingSchema); err != nil {
 		return err
 	}
+	// A task-traffic detach switches automerge off while it sweeps and restores
+	// it after; a crash mid-sweep leaves the setting at 0 in ex_fts_config.
+	// Reset it here so a normal restart always goes back to the FTS5 default.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts, rank) VALUES('automerge', 4)`); err != nil {
+		slog.Warn("[traffic] failed to reset full-text automerge", "err", err)
+	}
 	t.fts = true
 	return nil
 }

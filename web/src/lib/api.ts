@@ -131,6 +131,7 @@ import type {
   ServerStatusListEntry,
   ServerStatusOverview,
   ServerStatusPoint,
+  ServerStatusTask,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -1893,6 +1894,8 @@ export const api = {
     get<{ server: string; points: ServerStatusPoint[] }>(`/server-status/history?server=${encodeURIComponent(id)}`),
   serverStatusOverviewAll: () =>
     get<{ enabled: boolean; overviews: ServerStatusOverview[] }>("/server-status/overview-all"),
+  serverStatusTasks: () =>
+    get<{ tasks: ServerStatusTask[] }>("/server-status/tasks").then((r) => arr(r.tasks)),
   serverStatusSave: (input: ServerStatusInput) => post<{ ok: boolean; created: boolean }>("/server-status/servers", input),
   serverStatusDelete: (id: string) => del<{ ok: boolean }>(`/server-status/servers/${encodeURIComponent(id)}`),
   serverStatusTest: (input: ServerStatusInput) =>

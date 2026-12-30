@@ -54,6 +54,7 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 	}
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/mcp", rs.withAuth(rs.handleMCP))
 	rs.mux.HandleFunc("GET /v1/health", rs.withAuth(rs.handleHealth))
+	rs.mux.HandleFunc("GET /v1/tasks/stats", rs.withAuth(rs.handleTaskStats))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.handleExec))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
@@ -124,6 +125,19 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRunnerJSON(w, http.StatusOK, resp)
+}
+
+// handleTaskStats returns every tracked task's container resource usage (CPU,
+// memory). Backends without stats support report an empty list.
+func (rs *RunnerServer) handleTaskStats(w http.ResponseWriter, r *http.Request) {
+	var tasks []TaskStats
+	if provider, ok := rs.backend.(TaskStatsProvider); ok {
+		tasks = provider.TaskStats(r.Context())
+	}
+	if tasks == nil {
+		tasks = []TaskStats{}
+	}
+	writeRunnerJSON(w, http.StatusOK, TaskStatsResponse{Tasks: tasks})
 }
 
 func (rs *RunnerServer) handleExec(w http.ResponseWriter, r *http.Request) {

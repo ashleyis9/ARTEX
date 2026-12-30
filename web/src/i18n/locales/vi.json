@@ -3007,5 +3007,8 @@
   "cores": "nhân",
   "Offline": "Ngoại tuyến",
   "Open page": "Mở trang",
-  "Hide": "Ẩn"
+  "Hide": "Ẩn",
+  "Running tasks": "Tác vụ đang chạy",
+  "Elapsed": "Đã chạy",
+  "Goals": "Mục tiêu"
 }

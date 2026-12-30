@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
-import type { ServerStatusListEntry, ServerStatusOverview } from "@/lib/types";
+import type { ServerStatusListEntry, ServerStatusOverview, ServerStatusTask } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtBytes(n: number): string {
@@ -37,6 +37,26 @@ function MiniBar({ value }: { value: number }) {
     </span>
   );
 }
+function fmtTokens(n: number): string {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+function fmtDuration(sec: number): string {
+  const v = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(v / 3600);
+  const m = Math.floor((v % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${v % 60}s`;
+  return `${v}s`;
+}
+const TASK_STATUS_LABEL: Record<string, string> = {
+  running: "running",
+  created: "created",
+  paused: "paused",
+  queued: "queued",
+};
 
 // ServerStatusWidget is a floating status dock mounted over every page: a
 // compact chip (one dot per registered server + worst CPU/mem) that expands to
@@ -47,6 +67,7 @@ export function ServerStatusWidget() {
   const [servers, setServers] = React.useState<ServerStatusListEntry[]>([]);
   const [enabled, setEnabled] = React.useState(false);
   const [overviews, setOverviews] = React.useState<Record<string, ServerStatusOverview>>({});
+  const [tasks, setTasks] = React.useState<ServerStatusTask[]>([]);
   const [open, setOpen] = React.useState(false);
   const [hidden, setHidden] = React.useState(false);
 
@@ -60,6 +81,9 @@ export function ServerStatusWidget() {
       const list = Array.isArray(res?.servers) ? res.servers : [];
       setServers(list);
       setEnabled(res?.enabled !== false && list.length > 0);
+      // Running-task resources are independent of host server registration:
+      // fetch them even when no Glances server is configured yet.
+      api.serverStatusTasks().then(setTasks).catch(() => undefined);
       if (!list.length) return;
       const all = await api.serverStatusOverviewAll();
       const map: Record<string, ServerStatusOverview> = {};
@@ -78,7 +102,7 @@ export function ServerStatusWidget() {
     return setVisibleInterval(refresh, 5000);
   }, [refresh, hidden]);
 
-  if (hidden || !enabled || servers.length === 0) return null;
+  if (hidden || (!enabled && tasks.length === 0)) return null;
 
   const primary = servers.find((s) => overviews[s.server.id]?.server?.online) ?? servers[0];
   const ov = primary ? overviews[primary.server.id] : undefined;
@@ -102,10 +126,15 @@ export function ServerStatusWidget() {
         >
           <ServerIcon className="size-3.5" />
           <span className={cn("inline-block size-2 rounded-full", onlineCount === servers.length ? "bg-emerald-500" : "bg-amber-500")} />
-          <span className="font-medium">{onlineCount}/{servers.length}</span>
+          {servers.length > 0 && <span className="font-medium">{onlineCount}/{servers.length}</span>}
           {ov?.server?.online && (
             <span className="hidden text-muted-foreground sm:inline">
               CPU {pct(worstCpu)} · MEM {pct(worstMem)}
+            </span>
+          )}
+          {tasks.length > 0 && (
+            <span className="text-muted-foreground">
+              · {t("Tasks")} {tasks.length}
             </span>
           )}
         </button>
@@ -180,6 +209,47 @@ export function ServerStatusWidget() {
                 </div>
               );
             })}
+            {tasks.length > 0 && (
+              <div className="space-y-2 border-t pt-3">
+                <div className="font-medium text-xs text-muted-foreground">
+                  {t("Running tasks")} · {tasks.length}
+                </div>
+                {tasks.map((task) => {
+                  const tokens = (task.tokens?.input_tokens ?? 0) + (task.tokens?.output_tokens ?? 0);
+                  const findings = task.findings ? task.findings.critical + task.findings.high + task.findings.medium + task.findings.low : 0;
+                  const hasBox = (task.containers?.length ?? 0) > 0 || (task.container_cpu_percent ?? 0) > 0 || (task.container_mem_usage ?? 0) > 0;
+                  return (
+                    <div key={task.id} className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium text-xs">#{task.id} {task.name || task.id}</span>
+                        <Badge variant="outline" className={cn(
+                          "ml-auto shrink-0",
+                          task.status === "running" ? "border-emerald-500/50 text-emerald-600" : task.status === "paused" ? "border-amber-500/50 text-amber-600" : "text-muted-foreground",
+                        )}>
+                          {TASK_STATUS_LABEL[task.status] ?? task.status}
+                        </Badge>
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-muted-foreground text-xs">
+                        {(task.run_seconds ?? 0) > 0 && <span>{t("Elapsed")} {fmtDuration(task.run_seconds ?? 0)}</span>}
+                        {task.goals_total > 0 && <span>{t("Goals")} {task.goals_met}/{task.goals_total}</span>}
+                        {task.in_flight > 0 && <span>{t("In flight")} {task.in_flight}</span>}
+                        {findings > 0 && <span>{t("Findings")} {findings}</span>}
+                        {tokens > 0 && <span>tokens {fmtTokens(tokens)}</span>}
+                      </div>
+                      {hasBox && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                          <CpuIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="tabular-nums">{pct(task.container_cpu_percent ?? 0)}</span>
+                          <MiniBar value={task.container_cpu_percent ?? 0} />
+                          <MemoryStickIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="tabular-nums">{fmtBytes(task.container_mem_usage ?? 0)}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
           <div className="flex items-center justify-between border-t px-3 py-1.5 text-xs">
             <Link href="/system/server-status" className="text-muted-foreground hover:underline">
