@@ -93,6 +93,9 @@ func egressGranted(host string, grants []db.ScopeEgress) bool {
 		switch g.Kind {
 		case "domain":
 			d := strings.TrimSuffix(strings.ToLower(g.Value), ".")
+			if d == "*" {
+				return true
+			}
 			if d != "" && ipErr != nil && (host == d || strings.HasSuffix(host, "."+d)) {
 				return true
 			}

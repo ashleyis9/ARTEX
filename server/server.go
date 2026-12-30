@@ -4560,6 +4560,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_assets_max_shown":  limits.AssetsShown,
 		// Effective target noise profile (off by default): the stored setting, else ARTEX_NOISE_PROFILE.
 		"noise_profile": egress.CurrentProfile().Name,
+		// Sandbox egress scope restriction switch: when on, any public host is allowed.
+		"egress_allow_all": s.m.pg.GetBool(settingEgressAllowAll, false),
 	}
 }
 
@@ -4630,6 +4632,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// operation-constraint injection scope switches (default both on); take effect immediately (planner/worker read them every round), no agent rebuild needed.
 		ConstraintsInjectPlanner *bool `json:"constraints_inject_planner"`
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
+		EgressAllowAll           *bool `json:"egress_allow_all"` // sandbox egress scope off: allow any site
 		// Triage profile: an llm_profiles row serving the decision-model (/v1/systemone)
 		// contract, used for closed-list judgements (report_finding dedup). 0/null-safe:
 		// omit = keep, 0 = off. Read per agent run, so it applies to runs started afterwards.
@@ -4720,6 +4723,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressAllowAll != nil {
+		if err := s.m.pg.SetBool(settingEgressAllowAll, *req.EgressAllowAll); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

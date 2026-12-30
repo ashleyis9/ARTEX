@@ -162,6 +162,10 @@ type EgressPolicy struct {
 	// on those endpoints.
 	ADBSerial string
 
+	// AllowAll is set by the "*" scope domain: every host and address is in
+	// scope except the never-list and block rules. Used when the operator turns
+	// the scope restriction off ("allow any site").
+	AllowAll     bool
 	domainSet    map[string]struct{}
 	domainSetLen int
 	// Reload is panel-owned. The container proxy receives an immutable policy.
@@ -255,6 +259,10 @@ func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogge
 	}
 	for _, d := range domains {
 		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "*" {
+			p.AllowAll = true
+			continue
+		}
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
 		d = strings.TrimSuffix(d, ".")
@@ -513,6 +521,9 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
+	if p.AllowAll {
+		return true
+	}
 	if p.domainSet != nil && len(p.Domains) == p.domainSetLen {
 		for rem := h; ; {
 			if _, ok := p.domainSet[rem]; ok {
@@ -613,6 +624,11 @@ func (p *EgressPolicy) ipInScopeCIDR(addr netip.Addr) bool {
 		if v4 := netip.AddrFrom4([4]byte(b[12:])); p.inNever(v4) || isDefaultDeniedAddr(v4) {
 			return false
 		}
+	}
+	if p.AllowAll {
+		// Any public address is in scope; the never-list and default-denied
+		// ranges (loopback, RFC1918, link-local, metadata) still apply.
+		return !isDefaultDeniedAddr(addr)
 	}
 	for _, pfx := range p.CIDRs {
 		if pfx.Contains(addr) {

@@ -395,6 +395,10 @@ const (
 	// Target noise profile (off|quiet|balanced|aggressive). When stored it wins over
 	// ARTEX_NOISE_PROFILE, which stays the fallback; applied at startup and on PUT.
 	settingNoiseProfile = "noise_profile"
+	// settingEgressAllowAll disables the sandbox egress scope restriction: every
+	// public host is allowed (block rules and never-list still apply). Off by
+	// default. Read per exec so a toggle applies to running tasks at once.
+	settingEgressAllowAll = "egress_allow_all"
 	// settingTriageProfile names an llm_profiles row that serves the decision-model
 	// (/v1/systemone) contract: the triage client for closed-list judgements such as
 	// the duplicate check in report_finding. Empty or 0 = triage off (main model

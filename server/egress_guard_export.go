@@ -91,6 +91,9 @@ func ExportEgressGuardScope(pg *db.DB, taskIDs []int64) (EgressGuardScope, error
 			return EgressGuardScope{}, fmt.Errorf("task %d: %w", id, err)
 		}
 		for _, d := range pol.Domains {
+			if d == "*" {
+				continue
+			}
 			if !egressGuardDomainRE.MatchString(d) {
 				skip(d, "not a hostname suffix")
 				continue

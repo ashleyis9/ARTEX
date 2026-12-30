@@ -281,6 +281,11 @@ func canonScopeDomain(d string) (string, bool) {
 	if len(d) == 0 || len(d) > 253 {
 		return d, false
 	}
+	// "*" is the allow-all scope marker: every host name is in scope (block
+	// rules and the runner never-list still apply).
+	if d == "*" {
+		return "*", true
+	}
 	s := d
 	if strings.HasPrefix(s, "*.") {
 		s = s[2:]

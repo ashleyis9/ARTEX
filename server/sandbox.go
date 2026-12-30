@@ -325,6 +325,15 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 		}
 		return info.DenyRules[i].Pattern < info.DenyRules[j].Pattern
 	})
+	// Global switch "allow any site": the scope allowlist restriction is off, so
+	// the egress policy gets the "*" allow-all domain (block rules and the
+	// runner never-list still apply). Read per call so toggling applies to
+	// already-running tasks on their next exec without a restart.
+	if pg.GetBool(settingEgressAllowAll, false) {
+		info.ScopeDomains = []string{"*"}
+		info.ScopeCIDRs = nil
+		info.DenyRules = nil
+	}
 	return info, errors.Join(errs...)
 }
 
