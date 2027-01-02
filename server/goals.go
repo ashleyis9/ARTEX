@@ -30,6 +30,11 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	// A task created with source_task_ids inherits the source tasks' exploration
+	// data through the store, but its worker container mounts only its own
+	// workspace directory. Copy the source workspaces in before any worker can
+	// start, so continuation tasks can read the previous artifacts directly.
+	s.inheritSourceWorkspaces(t)
 	s.seed(t, seedText)
 	s.fingerprintTaskAsync(t, seedText)
 	if seedFirstIntent {
