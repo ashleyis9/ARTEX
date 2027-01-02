@@ -3,8 +3,10 @@
 package server
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -611,18 +613,39 @@ func shareWithExecGroup(root string, gid int) error {
 		return err
 	}
 	defer f.Close()
-	return shareOpenedExecEntry(f, gid)
+	// The parent directory is only needed to replace a hard-linked regular file
+	// by a private copy (breakHardLink); every other entry leaves it unused.
+	parent, err := os.Open(filepath.Dir(root))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return shareOpenedExecEntry(f, gid, parent, filepath.Base(root))
 }
 
-func shareOpenedExecEntry(f *os.File, gid int) error {
+// shareOpenedExecEntry shares one opened entry with the executor group and
+// recurses into directories. parent/name locate f's directory entry so a
+// hard-linked regular file can be replaced by a private copy.
+func shareOpenedExecEntry(f *os.File, gid int, parent *os.File, name string) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	if info.Mode().IsRegular() {
 		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Nlink > 1 {
-			return fmt.Errorf("refusing to share a file with another hard link")
+		if !ok {
+			return fmt.Errorf("no link count for %s", name)
+		}
+		if st.Nlink > 1 {
+			// A hard link shares its inode -- and with it the owner and the mode --
+			// with another name; that other name may sit outside the run directory
+			// (or even outside the data directory). Chown/chmod through the link
+			// would change it too, so replace this name by an independent copy and
+			// share the copy instead. The other link is left untouched.
+			if parent == nil || name == "" {
+				return fmt.Errorf("refusing to share a file with another hard link")
+			}
+			return breakHardLink(f, parent, name, info, st, gid)
 		}
 	}
 	if err := f.Chown(-1, gid); err != nil {
@@ -656,7 +679,7 @@ func shareOpenedExecEntry(f *os.File, gid int) error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		child := os.NewFile(uintptr(fd), name)
-		childErr := shareOpenedExecEntry(child, gid)
+		childErr := shareOpenedExecEntry(child, gid, f, name)
 		closeErr := child.Close()
 		if errors.Is(childErr, errExecPermissionTreeChanged) {
 			changed = true // Finish the other entries, but do not cache this walk.
@@ -676,6 +699,51 @@ func shareOpenedExecEntry(f *os.File, gid int) error {
 	if changed || !info.ModTime().Equal(after.ModTime()) {
 		return errExecPermissionTreeChanged
 	}
+	return nil
+}
+
+// breakHardLink replaces the directory entry (parent, name) -- a hard-linked
+// regular file open as f, with st describing it -- by an independent copy that
+// is then shared with the executor group like any other regular file: the copy
+// keeps the original owner, gets the executor group and group read/write. The
+// inode's other name keeps its own owner and mode. The directory mtime changes,
+// so the surrounding walk reports errExecPermissionTreeChanged and simply does
+// not record completion for this pass.
+func breakHardLink(f, parent *os.File, name string, info os.FileInfo, st *syscall.Stat_t, gid int) error {
+	tmp := ".artex-unlink-" + rand.Text()
+	fd, err := unix.Openat(int(parent.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return fmt.Errorf("%s: break hard link: %w", name, err)
+	}
+	tmpFile := os.NewFile(uintptr(fd), tmp)
+	published := false
+	defer func() {
+		if !published {
+			_ = unix.Unlinkat(int(parent.Fd()), tmp, 0)
+		}
+	}()
+	if _, err := io.Copy(tmpFile, f); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("%s: break hard link: copy: %w", name, err)
+	}
+	if err := tmpFile.Chown(int(st.Uid), gid); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("%s: break hard link: chown: %w", name, err)
+	}
+	if err := tmpFile.Chmod(info.Mode().Perm() | 0o060); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("%s: break hard link: chmod: %w", name, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("%s: break hard link: %w", name, err)
+	}
+	// Atomically put the copy under the original name; the other hard link keeps
+	// the old inode. The name lives in a directory the executor cannot rename in
+	// (the run directory itself is replaced entry-by-entry, never the parent chain).
+	if err := unix.Renameat(int(parent.Fd()), tmp, int(parent.Fd()), name); err != nil {
+		return fmt.Errorf("%s: break hard link: rename: %w", name, err)
+	}
+	published = true
 	return nil
 }
 

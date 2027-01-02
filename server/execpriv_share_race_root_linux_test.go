@@ -3,6 +3,7 @@
 package server
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -108,25 +109,29 @@ func TestShareWithExecGroupCannotChmodOutsideAsRoot(t *testing.T) {
 }
 
 // A hard link is an alias for an inode outside the run directory. Sharing it
-// would change that outside inode even though the walk never follows a symlink.
-func TestShareWithExecGroupRejectsHardLinkAsRoot(t *testing.T) {
+// must not change that outside inode: the alias is replaced by a private copy
+// and the copy is shared instead, keeping the other link untouched.
+func TestShareWithExecGroupBreaksHardLinkAsRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
 	base := t.TempDir()
 	run := filepath.Join(base, "run")
-	if err := os.Mkdir(run, 0o755); err != nil {
+	if err := os.Mkdir(run, 0o775); err != nil {
 		t.Fatal(err)
 	}
 	secret := filepath.Join(base, "root-secret")
 	if err := os.WriteFile(secret, []byte("synthetic secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(secret, filepath.Join(run, "alias")); err != nil {
+	alias := filepath.Join(run, "alias")
+	if err := os.Link(secret, alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := shareWithExecGroup(run, DefaultExecGID); err == nil {
-		t.Fatal("shared an inode with a hard link outside the run directory")
+	if err := shareWithExecGroup(run, DefaultExecGID); err != nil && !errors.Is(err, errExecPermissionTreeChanged) {
+		// Replacing the alias rewrites the directory, so the walk reports that it
+		// changed (its callers treat that as "do not cache this pass").
+		t.Fatalf("shareWithExecGroup: %v", err)
 	}
 	fi, err := os.Stat(secret)
 	if err != nil {
@@ -134,5 +139,19 @@ func TestShareWithExecGroupRejectsHardLinkAsRoot(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 || fi.Sys().(*syscall.Stat_t).Gid != 0 {
 		t.Fatalf("changed outside file: mode %04o, gid %d", fi.Mode().Perm(), fi.Sys().(*syscall.Stat_t).Gid)
+	}
+	afi, err := os.Stat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(fi, afi) {
+		t.Fatal("alias still shares the inode of the file outside the run directory")
+	}
+	ast := afi.Sys().(*syscall.Stat_t)
+	if ast.Nlink != 1 || int(ast.Gid) != DefaultExecGID || afi.Mode().Perm() != 0o660 {
+		t.Fatalf("copy not shared: nlink %d gid %d mode %04o", ast.Nlink, ast.Gid, afi.Mode().Perm())
+	}
+	if got, err := os.ReadFile(alias); err != nil || string(got) != "synthetic secret" {
+		t.Fatalf("copy content = %q, %v", got, err)
 	}
 }

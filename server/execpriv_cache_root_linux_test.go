@@ -195,29 +195,57 @@ func TestPermissionMigrationInvalidationAsRoot(t *testing.T) {
 	}
 }
 
-func TestPermissionMigrationFailureCannotLeaveCompletionAsRoot(t *testing.T) {
+// A hard link in a run directory is replaced by a private copy while sharing,
+// so the other link (here a root-only file outside the run directory) keeps
+// its owner and mode. Because replacing it rewrites the directory, the pass
+// must not be recorded as complete; a later start migrates again and records.
+func TestPermissionMigrationBreaksHardLinkWithoutRecordAsRoot(t *testing.T) {
 	f, file := permissionFixture(t)
 	alias := filepath.Join(f.work, "hardlink")
 	if err := os.Link(f.secret, alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err == nil {
-		t.Fatal("migration accepted a hard link")
-	}
-	entries, err := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed migration retained completion: %v, %v", entries, err)
-	}
-	if err := os.Remove(alias); err != nil {
+	// Push the directory's mtime into the past so the rename that breaks the link
+	// is guaranteed to move it: otherwise a coarse filesystem clock could keep
+	// the signature unchanged and the pass would be recorded as complete.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(f.work, old, old); err != nil {
 		t.Fatal(err)
 	}
 	if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err != nil {
+		t.Fatalf("migration over a hard link: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("migration that broke a hard link retained completion: %v, %v", entries, err)
+	}
+	sfi, err := os.Stat(f.secret)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if sfi.Mode().Perm() != 0o600 || sfi.Sys().(*syscall.Stat_t).Gid != 0 {
+		t.Fatalf("secret changed: mode %04o gid %d", sfi.Mode().Perm(), sfi.Sys().(*syscall.Stat_t).Gid)
+	}
+	afi, err := os.Stat(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(sfi, afi) {
+		t.Fatal("alias still shares the secret's inode")
+	}
+	if ast := afi.Sys().(*syscall.Stat_t); ast.Nlink != 1 || ast.Gid != uint32(DefaultExecGID) || afi.Mode().Perm() != 0o660 {
+		t.Fatalf("alias copy not shared: nlink %d gid %d mode %04o", ast.Nlink, ast.Gid, afi.Mode().Perm())
+	}
+	if got, err := os.ReadFile(alias); err != nil || string(got) != "root-secret\n" {
+		t.Fatalf("alias copy content = %q, %v", got, err)
+	}
+	if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err != nil {
+		t.Fatalf("second migration: %v", err)
+	}
 	assertSharedPermissionFile(t, file, DefaultExecGID)
-	fi, err := os.Stat(f.secret)
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("secret permissions changed: %v, %v", fi, err)
+	entries, err = os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("completed migration not recorded: %v, %v", entries, err)
 	}
 }
 
